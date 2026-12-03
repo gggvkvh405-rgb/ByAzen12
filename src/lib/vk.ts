@@ -41,6 +41,9 @@ export interface VkApiError {
 
 export function defaultRedirectUri(): string {
   if (typeof location !== 'undefined' && /^https?:$/.test(location.protocol)) {
+    if (location.hostname === 'byazen.app') {
+      return 'https://oauth.vk.com/blank.html';
+    }
     return `${location.origin}${location.pathname}`;
   }
   return 'https://oauth.vk.com/blank.html';

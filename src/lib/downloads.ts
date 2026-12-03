@@ -10,6 +10,26 @@ try {
   exeBase64 = '';
 }
 
+declare global {
+  interface Window {
+    __BYAZEN_DESKTOP__?: boolean;
+    byazenOpenExternal?: (url: string) => Promise<boolean>;
+    byazenSaveFile?: (filename: string, base64Data: string) => Promise<boolean>;
+  }
+}
+
+export function isDesktopApp(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__BYAZEN_DESKTOP__);
+}
+
+export function openExternalUrl(url: string): void {
+  if (typeof window !== 'undefined' && typeof window.byazenOpenExternal === 'function') {
+    void window.byazenOpenExternal(url);
+    return;
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
 // Снимок исходного документа (включая singlefile-скрипты и стили) до монтирования React.
 const INITIAL_HTML_SNAPSHOT = `<!doctype html>\n${document.documentElement.outerHTML}`;
 
@@ -38,13 +58,23 @@ export function saveBlob(blob: Blob, filename: string): void {
 
 export function downloadExe(): boolean {
   if (!hasEmbeddedExe()) return false;
+  const clean = exeBase64.replace(/\s/g, '');
+  if (typeof window !== 'undefined' && typeof window.byazenSaveFile === 'function') {
+    void window.byazenSaveFile('ByAzen.exe', clean);
+    return true;
+  }
   saveBlob(
-    base64ToBlob(exeBase64, 'application/vnd.microsoft.portable-executable'),
+    base64ToBlob(clean, 'application/vnd.microsoft.portable-executable'),
     'ByAzen.exe',
   );
   return true;
 }
 
 export function downloadPortableHtml(): void {
+  if (typeof window !== 'undefined' && typeof window.byazenSaveFile === 'function') {
+    const encoded = btoa(unescape(encodeURIComponent(INITIAL_HTML_SNAPSHOT)));
+    void window.byazenSaveFile('ByAzen.html', encoded);
+    return;
+  }
   saveBlob(new Blob([INITIAL_HTML_SNAPSHOT], { type: 'text/html;charset=utf-8' }), 'ByAzen.html');
 }

@@ -35,7 +35,13 @@ import { DotifyIcon, VkIcon, YouTubeIcon } from './components/Icons';
 import { tracks as libraryTracks, genreList } from './data/tracks';
 import { makeCover } from './lib/cover';
 import { formatTime, pluralTracks } from './lib/format';
-import { downloadExe, downloadPortableHtml, hasEmbeddedExe } from './lib/downloads';
+import {
+  downloadExe,
+  downloadPortableHtml,
+  hasEmbeddedExe,
+  isDesktopApp,
+  openExternalUrl,
+} from './lib/downloads';
 import { getOfflineTrackUrl } from './lib/synth';
 import {
   detectSearchIntent,
@@ -428,8 +434,8 @@ export default function App() {
   const openSpotify = useCallback(
     (query: string) => {
       const url = spotifySearchUrl(query);
-      window.open(url, '_blank', 'noopener,noreferrer');
-      flash('Открыли поиск Dotify / Spotify в новой вкладке.');
+      openExternalUrl(url);
+      flash('Открыли поиск Dotify / Spotify.');
     },
     [flash],
   );
@@ -689,18 +695,20 @@ export default function App() {
         </nav>
 
         <div className="mt-auto space-y-3">
-          <button
-            type="button"
-            disabled={!hasEmbeddedExe()}
-            onClick={() => {
-              if (!downloadExe()) flash('EXE ещё не собран в этой dev-сборке.');
-              else flash('Скачивание ByAzen.exe началось.');
-            }}
-            className="flex w-full items-center gap-3 bg-white px-3 py-3 text-[12px] font-medium text-black transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
-          >
-            <ArrowDownToLine size={15} />
-            Скачать ByAzen.exe
-          </button>
+          {!isDesktopApp() && (
+            <button
+              type="button"
+              disabled={!hasEmbeddedExe()}
+              onClick={() => {
+                if (!downloadExe()) flash('EXE ещё не собран в этой dev-сборке.');
+                else flash('Скачивание ByAzen.exe началось.');
+              }}
+              className="flex w-full items-center gap-3 bg-white px-3 py-3 text-[12px] font-medium text-black transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <ArrowDownToLine size={15} />
+              Скачать ByAzen.exe
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setVkSettingsOpen(true)}
@@ -898,8 +906,8 @@ export default function App() {
                   <Download size={20} className="text-white/50" />
                   <h3 className="mt-5 font-display text-lg">ByAzen.exe</h3>
                   <p className="mt-3 text-xs leading-relaxed text-white/40">
-                    Нативный Win32-launcher. Внутри — автономный плеер: распаковывается в
-                    %TEMP%\ByAzen и открывается в браузере. Иконка A, без установки.
+                    Настоящее нативное Win32-приложение с собственным тёмным окном (Edge WebView2),
+                    иконкой A и встроенным движком плеера — без открытия браузера и без установки.
                   </p>
                   <button
                     type="button"

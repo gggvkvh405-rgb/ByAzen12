@@ -169,8 +169,8 @@ function viteBuild() {
 }
 
 function compileExe(htmlPath, outputPath) {
-  const realGcc = which('x86_64-w64-mingw32-gcc');
-  const zig = realGcc ? null : findZig();
+  const realGpp = which('x86_64-w64-mingw32-g++');
+  const zig = realGpp ? null : findZig();
 
   const work = path.join(buildDir, 'win');
   fs.rmSync(work, { recursive: true, force: true });
@@ -181,15 +181,15 @@ function compileExe(htmlPath, outputPath) {
 
   const toolchainBin = path.join(buildDir, 'toolchain');
   fs.mkdirSync(toolchainBin, { recursive: true });
-  let gcc = realGcc;
+  let gpp = realGpp;
   let windres = which('x86_64-w64-mingw32-windres');
 
-  if (!gcc) {
-    // MinGW-w64 target через Zig: windows-gnu использует заголовки и CRT MinGW-w64.
-    gcc = path.join(toolchainBin, 'x86_64-w64-mingw32-gcc');
+  if (!gpp) {
+    // MinGW-w64 C++ target через Zig: windows-gnu использует заголовки и CRT MinGW-w64 со статической линковкой.
+    gpp = path.join(toolchainBin, 'x86_64-w64-mingw32-g++');
     fs.writeFileSync(
-      gcc,
-      `#!/bin/sh\nexec "${zig}" cc -target x86_64-windows-gnu "$@"\n`,
+      gpp,
+      `#!/bin/sh\nexec "${zig}" c++ -target x86_64-windows-gnu "$@"\n`,
       { mode: 0o755 },
     );
   }
@@ -204,7 +204,7 @@ function compileExe(htmlPath, outputPath) {
 
   const resourceObject = path.join(work, 'byazem.res.o');
   const resourceRes = path.join(work, 'byazem.res');
-  if (realGcc && windres && !windres.includes('toolchain')) {
+  if (realGpp && windres && !windres.includes('toolchain')) {
     run(windres, ['byazem.rc', '-O', 'coff', '-o', resourceObject], { cwd: work });
   } else {
     run(windres, ['-i', 'byazem.rc', '-o', resourceRes], { cwd: work });
@@ -212,17 +212,27 @@ function compileExe(htmlPath, outputPath) {
   const resourceInput = fs.existsSync(resourceObject) ? resourceObject : resourceRes;
 
   const args = [
+    '-std=c++17',
     '-O2',
     '-s',
-    path.join(root, 'scripts', 'launcher.c'),
+    ...(realGpp ? ['-static', '-static-libgcc', '-static-libstdc++'] : []),
+    `-I${path.join(root, 'scripts')}`,
+    `-I${path.join(root, 'scripts', 'native')}`,
+    path.join(root, 'scripts', 'desktop_app.cc'),
     resourceInput,
     '-o',
     outputPath,
     '-Wl,--subsystem,windows',
+    '-lole32',
+    '-lshlwapi',
+    '-lversion',
+    '-ladvapi32',
     '-lshell32',
     '-luser32',
+    '-lgdi32',
+    '-lcomdlg32',
   ];
-  run(gcc, args, { cwd: work });
+  run(gpp, args, { cwd: work });
   if (!fs.existsSync(outputPath)) throw new Error('MinGW не создал ByAzen.exe');
 }
 
