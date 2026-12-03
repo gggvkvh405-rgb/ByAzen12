@@ -168,6 +168,29 @@ function viteBuild() {
   run(npx, ['vite', 'build']);
 }
 
+function writeAppHtmlHeader(htmlPath, headerPath) {
+  const html = fs.readFileSync(htmlPath);
+  const lines = ['#pragma once', '#include <cstddef>', 'static const char kByAzenAppHtml[] ='];
+  const step = 120;
+  for (let i = 0; i < html.length; i += step) {
+    let line = '  "';
+    const end = Math.min(html.length, i + step);
+    for (let j = i; j < end; j++) {
+      const b = html[j];
+      if (b === 0x22) line += '\\"';
+      else if (b === 0x5c) line += '\\\\';
+      else if (b === 0x0a) line += '\\n';
+      else if (b === 0x0d) line += '\\r';
+      else if (b >= 32 && b <= 126 && b !== 0x3f) line += String.fromCharCode(b);
+      else line += `\\x${b.toString(16).padStart(2, '0')}" "`;
+    }
+    line += '"';
+    lines.push(line);
+  }
+  lines.push(`;\nstatic const std::size_t kByAzenAppHtmlLen = ${html.length}u;\n`);
+  fs.writeFileSync(headerPath, lines.join('\n'));
+}
+
 function compileExe(htmlPath, outputPath) {
   const realGpp = which('x86_64-w64-mingw32-g++');
   const zig = realGpp ? null : findZig();
@@ -175,8 +198,9 @@ function compileExe(htmlPath, outputPath) {
   const work = path.join(buildDir, 'win');
   fs.rmSync(work, { recursive: true, force: true });
   fs.mkdirSync(work, { recursive: true });
-  fs.copyFileSync(htmlPath, path.join(work, 'byazem.html'));
+  writeAppHtmlHeader(htmlPath, path.join(work, 'app_html_data.h'));
   fs.copyFileSync(path.join(root, 'scripts', 'byazem.rc'), path.join(work, 'byazem.rc'));
+  fs.copyFileSync(path.join(root, 'scripts', 'byazem.manifest'), path.join(work, 'byazem.manifest'));
   makeIco(path.join(work, 'byazem.ico'));
 
   const toolchainBin = path.join(buildDir, 'toolchain');
@@ -214,8 +238,8 @@ function compileExe(htmlPath, outputPath) {
   const args = [
     '-std=c++17',
     '-O2',
-    '-s',
     ...(realGpp ? ['-static', '-static-libgcc', '-static-libstdc++'] : []),
+    `-I${work}`,
     `-I${path.join(root, 'scripts')}`,
     `-I${path.join(root, 'scripts', 'native')}`,
     path.join(root, 'scripts', 'desktop_app.cc'),
@@ -223,6 +247,7 @@ function compileExe(htmlPath, outputPath) {
     '-o',
     outputPath,
     '-Wl,--subsystem,windows',
+    '-ldwmapi',
     '-lole32',
     '-lshlwapi',
     '-lversion',

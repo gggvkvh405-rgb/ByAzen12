@@ -1,5 +1,5 @@
 1 ICON "byazem.ico"
-101 RCDATA "byazem.html"
+1 24 "byazem.manifest"
 
 1 VERSIONINFO
 FILEVERSION 1,0,0,0
