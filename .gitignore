@@ -2,11 +2,11 @@ node_modules
 dist
 build
 public/ByAzen.exe
-ByAzen.exe
 ByAzen-preview.png
 src/assets/byazem.exe.base64.txt
 .tools
 *.log
+
 
 
 
