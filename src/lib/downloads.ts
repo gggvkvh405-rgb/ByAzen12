@@ -15,11 +15,27 @@ declare global {
     __BYAZEN_DESKTOP__?: boolean;
     byazenOpenExternal?: (url: string) => Promise<boolean>;
     byazenSaveFile?: (filename: string, base64Data: string) => Promise<boolean>;
+    byazenToggleFullscreen?: () => Promise<boolean>;
   }
 }
 
 export function isDesktopApp(): boolean {
   return typeof window !== 'undefined' && Boolean(window.__BYAZEN_DESKTOP__);
+}
+
+export async function toggleAppFullscreen(): Promise<boolean> {
+  if (typeof window !== 'undefined' && typeof window.byazenToggleFullscreen === 'function') {
+    return Boolean(await window.byazenToggleFullscreen());
+  }
+  if (typeof document !== 'undefined') {
+    if (!document.fullscreenElement) {
+      await document.documentElement.requestFullscreen?.();
+      return true;
+    }
+    await document.exitFullscreen?.();
+    return false;
+  }
+  return false;
 }
 
 export function openExternalUrl(url: string): void {

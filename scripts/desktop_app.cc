@@ -37,6 +37,12 @@ static const GUID IID_ByAzenNewWindowHandler = {
 static const GUID IID_ByAzenWebResourceHandler = {
     0xab00b74c, 0x15f1, 0x4646, {0x80, 0xe8, 0xe7, 0x63, 0x41, 0xd2, 0x5d, 0x71}};
 
+static const GUID IID_ByAzenAccelKeyHandler = {
+    0xb29c7e28, 0xfa79, 0x41a8, {0x8e, 0x44, 0x65, 0x81, 0x1c, 0x76, 0xdc, 0xb2}};
+
+static const GUID IID_ByAzenFullScreenHandler = {
+    0xe45d98b1, 0xafef, 0x45be, {0x8b, 0xaf, 0x6c, 0x77, 0x28, 0x86, 0x7f, 0x73}};
+
 MIDL_INTERFACE("c979903e-d4ca-4228-92eb-47ee3fa96eab")
 IByAzenController2 : public ICoreWebView2Controller {
 public:
@@ -54,6 +60,132 @@ public:
   virtual HRESULT STDMETHODCALLTYPE remove_DOMContentLoaded(EventRegistrationToken t) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_CookieManager(void **mgr) = 0;
   virtual HRESULT STDMETHODCALLTYPE get_Environment(ICoreWebView2Environment **env) = 0;
+};
+
+// Native borderless Win32 fullscreen state (F11 + HTML5 fullscreen element sync)
+struct FullscreenController {
+  HWND hwnd = nullptr;
+  bool isFullscreen = false;
+  LONG_PTR savedStyle = 0;
+  LONG_PTR savedExStyle = 0;
+  WINDOWPLACEMENT savedPlacement = {sizeof(WINDOWPLACEMENT)};
+
+  void setFullscreen(bool enable) {
+    if (!hwnd || enable == isFullscreen) return;
+    if (enable) {
+      savedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+      savedExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+      savedPlacement.length = sizeof(WINDOWPLACEMENT);
+      GetWindowPlacement(hwnd, &savedPlacement);
+
+      MONITORINFO mi = {sizeof(MONITORINFO)};
+      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      if (GetMonitorInfoW(mon, &mi)) {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, savedStyle & ~(WS_CAPTION | WS_THICKFRAME));
+        SetWindowLongPtrW(
+            hwnd, GWL_EXSTYLE,
+            savedExStyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+        SetWindowPos(
+            hwnd, HWND_TOP,
+            mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        isFullscreen = true;
+      }
+    } else {
+      SetWindowLongPtrW(hwnd, GWL_STYLE, savedStyle);
+      SetWindowLongPtrW(hwnd, GWL_EXSTYLE, savedExStyle);
+      SetWindowPlacement(hwnd, &savedPlacement);
+      SetWindowPos(
+          hwnd, nullptr, 0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+      isFullscreen = false;
+    }
+  }
+
+  bool toggle() {
+    setFullscreen(!isFullscreen);
+    return isFullscreen;
+  }
+};
+
+// Intercepts F11 natively inside WebView2 before Chromium swallows it
+class AcceleratorKeyHandler : public ICoreWebView2AcceleratorKeyPressedEventHandler {
+public:
+  explicit AcceleratorKeyHandler(FullscreenController *fs) : m_fs(fs) {}
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = --m_refs;
+    if (r == 0) delete this;
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ByAzenAccelKeyHandler)) {
+      *ppv = static_cast<ICoreWebView2AcceleratorKeyPressedEventHandler *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2Controller * /*sender*/,
+      ICoreWebView2AcceleratorKeyPressedEventArgs *args) override {
+    if (!args || !m_fs) return S_OK;
+    COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+    UINT vkey = 0;
+    if (SUCCEEDED(args->get_KeyEventKind(&kind)) &&
+        SUCCEEDED(args->get_VirtualKey(&vkey))) {
+      if (vkey == VK_F11 && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN) {
+        COREWEBVIEW2_PHYSICAL_KEY_STATUS status = {};
+        if (SUCCEEDED(args->get_PhysicalKeyStatus(&status)) && !status.WasKeyDown) {
+          m_fs->toggle();
+        }
+        args->put_Handled(TRUE);
+      }
+    }
+    return S_OK;
+  }
+
+private:
+  FullscreenController *m_fs = nullptr;
+  std::atomic<ULONG> m_refs{1};
+};
+
+// Syncs HTML5 video/iframe fullscreen button with native borderless Win32 fullscreen
+class HtmlFullScreenHandler : public ICoreWebView2ContainsFullScreenElementChangedEventHandler {
+public:
+  explicit HtmlFullScreenHandler(FullscreenController *fs) : m_fs(fs) {}
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = --m_refs;
+    if (r == 0) delete this;
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ByAzenFullScreenHandler)) {
+      *ppv = static_cast<ICoreWebView2ContainsFullScreenElementChangedEventHandler *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *sender, IUnknown * /*args*/) override {
+    if (!sender || !m_fs) return S_OK;
+    BOOL containsFs = FALSE;
+    if (SUCCEEDED(sender->get_ContainsFullScreenElement(&containsFs))) {
+      m_fs->setFullscreen(containsFs == TRUE);
+    }
+    return S_OK;
+  }
+
+private:
+  FullscreenController *m_fs = nullptr;
+  std::atomic<ULONG> m_refs{1};
 };
 
 // Serves https://byazen.app/ directly from RAM (no temp/dropper files on disk!)
@@ -173,7 +305,6 @@ static void apply_monochrome_window_chrome(HINSTANCE instance, HWND hwnd) {
   if (bigIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
   if (smallIcon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
 
-  // Direct link to dwmapi.dll (standard Win10/11 desktop API, no dynamic GetProcAddress)
   BOOL dark = TRUE;
   if (FAILED(DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark)))) {
     DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
@@ -204,13 +335,13 @@ static void apply_monochrome_window_chrome(HINSTANCE instance, HWND hwnd) {
 static std::vector<unsigned char> decode_base64(const std::string &in) {
   static const signed char lut[256] = {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
       52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
       -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
       15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
       -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
       41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -243,14 +374,20 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     app.set_size(1340, 860, WEBVIEW_HINT_NONE);
     app.set_size(920, 620, WEBVIEW_HINT_MIN);
 
+    FullscreenController fullscreen;
     HWND hwnd = nullptr;
     auto wndRes = app.window();
     if (wndRes.ok()) {
       hwnd = static_cast<HWND>(wndRes.value());
+      fullscreen.hwnd = hwnd;
       apply_monochrome_window_chrome(instance, hwnd);
     }
 
     app.init("window.__BYAZEN_DESKTOP__ = true;");
+
+    app.bind("byazenToggleFullscreen", [&fullscreen](const std::string &) -> std::string {
+      return fullscreen.toggle() ? "true" : "false";
+    });
 
     app.bind("byazenOpenExternal", [](const std::string &req) -> std::string {
       std::string url = webview::detail::json_parse(req, "", 0);
@@ -289,6 +426,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     if (ctrlRes.ok() && ctrlRes.value()) {
       auto *controller = static_cast<ICoreWebView2Controller *>(ctrlRes.value());
 
+      EventRegistrationToken accelToken = {};
+      auto *accelHandler = new AcceleratorKeyHandler(&fullscreen);
+      controller->add_AcceleratorKeyPressed(accelHandler, &accelToken);
+      accelHandler->Release();
+
       IByAzenController2 *ctrl2 = nullptr;
       if (SUCCEEDED(controller->QueryInterface(
               IID_ByAzenController2, reinterpret_cast<void **>(&ctrl2))) &&
@@ -306,6 +448,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
           settings->put_IsZoomControlEnabled(FALSE);
           settings->Release();
         }
+
+        EventRegistrationToken fsToken = {};
+        auto *fsHandler = new HtmlFullScreenHandler(&fullscreen);
+        wv->add_ContainsFullScreenElementChanged(fsHandler, &fsToken);
+        fsHandler->Release();
 
         EventRegistrationToken nwToken = {};
         auto *nwHandler = new ExternalLinkHandler();

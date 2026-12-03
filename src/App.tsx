@@ -12,6 +12,7 @@ import {
   History,
   Home,
   ListMusic,
+  Maximize2,
   Music2,
   Pause,
   Play,
@@ -41,6 +42,7 @@ import {
   hasEmbeddedExe,
   isDesktopApp,
   openExternalUrl,
+  toggleAppFullscreen,
 } from './lib/downloads';
 import { getOfflineTrackUrl } from './lib/synth';
 import {
@@ -310,6 +312,11 @@ export default function App() {
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      if (event.code === 'F11') {
+        event.preventDefault();
+        void toggleAppFullscreen();
+        return;
+      }
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -725,11 +732,19 @@ export default function App() {
             <Upload size={15} />
             Загрузить музыку
           </button>
+          <button
+            type="button"
+            onClick={() => void toggleAppFullscreen()}
+            className="flex w-full items-center gap-3 border border-white/10 px-3 py-3 text-[12px] text-white/55 transition-colors hover:border-white/30 hover:text-white"
+          >
+            <Maximize2 size={15} />
+            Полный экран (F11)
+          </button>
           <p className="pt-3 text-[9px] leading-relaxed tracking-[0.22em] text-white/25">
             SPACE · PLAY/PAUSE
             <br />
             ARROWS · SEEK / VOLUME
-            <br />N / P · NEXT / PREV
+            <br />N / P · NEXT / PREV · F11
           </p>
         </div>
       </aside>
@@ -1395,7 +1410,26 @@ export default function App() {
         error={vkError}
       />
 
-      <YouTubeModal item={youtubeItem} onClose={() => setYoutubeItem(null)} />
+      <YouTubeModal
+        item={youtubeItem}
+        onClose={() => setYoutubeItem(null)}
+        onPlayAsAudio={(yt, streamUrl) => {
+          const ytTrack: Track = {
+            id: `yt-audio-${yt.id}`,
+            title: yt.title,
+            artist: yt.channel,
+            album: 'YouTube Music',
+            cover: yt.thumbnail || makeCover(`yt-${yt.id}`, yt.title, yt.channel),
+            src: streamUrl,
+            duration: yt.duration,
+            genre: 'YouTube · Аудио',
+            source: 'youtube',
+            externalUrl: yt.url,
+          };
+          playTrack(ytTrack, [ytTrack, ...queue.filter((t) => t.id !== ytTrack.id)]);
+          flash(`Играет аудиопоток: ${yt.title}`);
+        }}
+      />
 
       {dragActive && (
         <div className="pointer-events-none fixed inset-0 z-[120] grid place-items-center border-2 border-dashed border-white/50 bg-black/85">

@@ -287,6 +287,22 @@ interface PipedItem {
   type?: string;
 }
 
+interface PipedAudioStream {
+  url?: string;
+  mimeType?: string;
+  bitrate?: number;
+}
+
+interface PipedStreamsResponse {
+  title?: string;
+  uploader?: string;
+  thumbnailUrl?: string;
+  duration?: number;
+  audioStreams?: PipedAudioStream[];
+}
+
+export type YouTubeEmbedMode = 'youtube' | 'piped' | 'invidious';
+
 export async function searchYouTube(query: string): Promise<YouTubeItem[]> {
   let data: { items?: PipedItem[] } | null = null;
   let lastError: unknown = null;
@@ -320,7 +336,35 @@ export async function searchYouTube(query: string): Promise<YouTubeItem[]> {
     .filter((item) => item.id);
 }
 
-export function youtubeEmbedUrl(id: string): string {
+export async function resolveYouTubeAudioStream(videoId: string): Promise<string | null> {
+  for (const base of PIPED_INSTANCES) {
+    try {
+      const data = await fetchJson<PipedStreamsResponse>(`${base}/streams/${videoId}`, 10000);
+      const streams = (data.audioStreams || []).filter((s) => Boolean(s.url));
+      if (streams.length) {
+        // Предпочитаем m4a/mp4 или самый высокий битрейт
+        streams.sort((a, b) => {
+          const aMp4 = (a.mimeType || '').includes('mp4') ? 1 : 0;
+          const bMp4 = (b.mimeType || '').includes('mp4') ? 1 : 0;
+          if (aMp4 !== bMp4) return bMp4 - aMp4;
+          return asNumber(b.bitrate) - asNumber(a.bitrate);
+        });
+        return streams[0].url || null;
+      }
+    } catch {
+      // Переходим к следующему инстансу
+    }
+  }
+  return null;
+}
+
+export function youtubeEmbedUrl(id: string, mode: YouTubeEmbedMode = 'youtube'): string {
+  if (mode === 'piped') {
+    return `https://piped.private.coffee/embed/${id}?autoplay=true`;
+  }
+  if (mode === 'invidious') {
+    return `https://inv.nadeko.net/embed/${id}?autoplay=1`;
+  }
   return `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0`;
 }
 
