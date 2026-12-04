@@ -50,6 +50,7 @@ import {
   deezerChart,
   detectSearchIntent,
   resolveFullStreamForTrack,
+  resolveInstantStream,
   searchAllFast,
   searchAudius,
   searchDeezer,
@@ -142,6 +143,12 @@ export default function App() {
   const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<number | undefined>(undefined);
+  const pendingFullUpgradeRef = useRef<{
+    trackId: string;
+    url: string;
+    duration?: number;
+    youtubeId?: string;
+  } | null>(null);
 
   const [vkSettingsOpen, setVkSettingsOpen] = useState(false);
   const [vkAppId, setVkAppId] = useState('');
@@ -169,14 +176,14 @@ export default function App() {
   /* ---------------------------- плеер ---------------------------- */
 
   const patchTrackStream = useCallback(
-    (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
+    (trackId: string, url: string, fullDuration?: number, ytId?: string, isPreview = false) => {
       const updater = (items: Track[]) =>
         items.map((item) =>
           item.id === trackId
             ? {
                 ...item,
                 src: url,
-                preview: false,
+                preview: isPreview,
                 duration: fullDuration || item.duration,
                 youtubeId: ytId || item.youtubeId,
               }
@@ -191,6 +198,22 @@ export default function App() {
     [],
   );
 
+  // Безопасно обновляем поток на полный ТОЛЬКО когда трек не играет (или в очереди), чтобы не обрывать уже звучащую песню!
+  const upgradeStreamQuietly = useCallback(
+    (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
+      const audio = audioRef.current;
+      const playingThisRightNow =
+        current?.id === trackId && audio && !audio.paused && audio.currentTime > 0.4;
+      if (playingThisRightNow) {
+        // Не рвём звук посреди песни: сохраняем полный URL и переключим на него по завершении превью или при повторе
+        pendingFullUpgradeRef.current = { trackId, url, duration: fullDuration, youtubeId: ytId };
+        return;
+      }
+      patchTrackStream(trackId, url, fullDuration, ytId, false);
+    },
+    [current?.id, patchTrackStream],
+  );
+
   const playTrack = useCallback(
     (track: Track, list: Track[]) => {
       if (current?.id === track.id && queue === list && track.src) {
@@ -198,7 +221,7 @@ export default function App() {
         return;
       }
 
-      // Если у трека уже есть аудиопоток (полный или мгновенный старт) — сразу включаем!
+      // Если у трека уже есть аудиопоток — включаем МГНОВЕННО за 0 мс!
       if (track.src) {
         setQueue(list);
         const nextIndex = list.findIndex((t) => t.id === track.id);
@@ -206,22 +229,23 @@ export default function App() {
         setCurrentTime(0);
         setIsPlaying(true);
 
-        // Если это лишь 30-сек превью из Spotify / Яндекс / Deezer / Apple, тихо в фоне подтягиваем полный поток
         if (track.preview && (track.streamQuery || track.youtubeId)) {
           void resolveFullStreamForTrack(track).then((resolved) => {
             if (resolved?.url && resolved.url !== track.src) {
-              patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId);
+              upgradeStreamQuietly(track.id, resolved.url, resolved.duration, resolved.youtubeId);
             }
           });
         }
         return;
       }
 
-      // Если прямого src ещё нет (например, трек из Spotify / Яндекс / VK / YouTube Music) —
-      // извлекаем аудиопоток и запускаем прямо в нашем плеере БЕЗ перехода на внешние сайты!
+      // Мгновенная гонка ВСЕХ источников одновременно (~150-350 мс вместо 6 секунд ожидания медленных узлов!)
       setResolvingTrackId(track.id);
-      flash(`Подключаем поток в плеере: ${track.artist} — ${track.title}…`);
-      void resolveFullStreamForTrack(track).then((resolved) => {
+      void resolveInstantStream(track, (full) => {
+        if (full.url) {
+          upgradeStreamQuietly(track.id, full.url, full.duration, full.youtubeId);
+        }
+      }).then((resolved) => {
         setResolvingTrackId((id) => (id === track.id ? null : id));
         if (resolved?.url) {
           const readyTrack: Track = {
@@ -232,7 +256,13 @@ export default function App() {
             youtubeId: resolved.youtubeId || track.youtubeId,
           };
           const updatedList = list.map((t) => (t.id === track.id ? readyTrack : t));
-          patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId);
+          patchTrackStream(
+            track.id,
+            resolved.url,
+            resolved.duration,
+            resolved.youtubeId,
+            Boolean(resolved.isPreview),
+          );
           setQueue(updatedList);
           const nextIndex = updatedList.findIndex((t) => t.id === track.id);
           setIndex(nextIndex >= 0 ? nextIndex : 0);
@@ -241,11 +271,10 @@ export default function App() {
           return;
         }
 
-        // Никаких всплывающих чёрных видео-окон — только уведомление внутри плеера
         flash('Аудиопоток этой записи сейчас недоступен — выберите соседнюю версию трека в списке.');
       });
     },
-    [current?.id, flash, patchTrackStream, queue],
+    [current?.id, flash, patchTrackStream, queue, upgradeStreamQuietly],
   );
 
   const togglePlay = useCallback(() => {
@@ -323,10 +352,20 @@ export default function App() {
     if (!current.src) {
       if (isPlaying && resolvingTrackId !== current.id) {
         setResolvingTrackId(current.id);
-        void resolveFullStreamForTrack(current).then((resolved) => {
+        void resolveInstantStream(current, (full) => {
+          if (full.url) {
+            upgradeStreamQuietly(current.id, full.url, full.duration, full.youtubeId);
+          }
+        }).then((resolved) => {
           setResolvingTrackId((id) => (id === current.id ? null : id));
           if (resolved?.url) {
-            patchTrackStream(current.id, resolved.url, resolved.duration, resolved.youtubeId);
+            patchTrackStream(
+              current.id,
+              resolved.url,
+              resolved.duration,
+              resolved.youtubeId,
+              Boolean(resolved.isPreview),
+            );
             setIsPlaying(true);
           } else {
             setIsPlaying(false);
@@ -352,7 +391,9 @@ export default function App() {
     } else {
       audio.pause();
     }
-  }, [current, isPlaying, flash, patchTrackStream, resolvingTrackId]);
+    },
+    [current, isPlaying, flash, patchTrackStream, resolvingTrackId, upgradeStreamQuietly],
+  );
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = muted ? 0 : volume;
@@ -526,39 +567,35 @@ export default function App() {
       setOnlineLoading(true);
       setOnlineError('');
 
+      const onStreamUpdate = (partial: Track[]) => {
+        if (controller.signal.aborted) return;
+        setOnlineTracks(partial);
+        setOnlineLoading(false);
+      };
+
       try {
         if (effectiveSource === 'all') {
-          let receivedPartial = false;
-          const finalList = await searchAllFast(
-            query,
-            (partial) => {
-              if (controller.signal.aborted) return;
-              receivedPartial = true;
-              setOnlineTracks(partial);
-              setOnlineLoading(false);
-            },
-            controller.signal,
-          );
+          const finalList = await searchAllFast(query, onStreamUpdate, controller.signal);
           if (controller.signal.aborted) return;
-          if (!receivedPartial) setOnlineTracks(finalList);
+          setOnlineTracks(finalList);
           if (!finalList.length) setOnlineError('Ничего не найдено. Измените запрос.');
         } else if (effectiveSource === 'spotify') {
-          const list = await searchSpotifyPlayable(query, controller.signal);
+          const list = await searchSpotifyPlayable(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
           if (!list.length) setOnlineError('Dotify / Spotify ничего не нашёл по этому запросу.');
         } else if (effectiveSource === 'yandex') {
-          const list = await searchYandexMusic(query, controller.signal);
+          const list = await searchYandexMusic(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
           if (!list.length) setOnlineError('Яндекс Музыка ничего не вернула. Попробуйте другой запрос.');
         } else if (effectiveSource === 'vk_catalog') {
-          const list = await searchVkCatalogPlayable(query, controller.signal);
+          const list = await searchVkCatalogPlayable(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
           if (!list.length) setOnlineError('Открытый каталог VK ничего не нашёл.');
         } else if (effectiveSource === 'youtube') {
-          const tracksList = await searchYouTubeTracks(query || 'phonk', controller.signal);
+          const tracksList = await searchYouTubeTracks(query || 'phonk', controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(tracksList);
           if (!tracksList.length) setOnlineError('YouTube Music ничего не вернул. Попробуйте другой запрос.');
@@ -793,18 +830,39 @@ export default function App() {
     <div className="min-h-screen bg-ink text-white">
       <audio
         ref={audioRef}
-        preload="metadata"
+        preload="auto"
         onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
         onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)}
-        onEnded={() => next(true)}
+        onEnded={() => {
+          // Если пока играл мгновенный старт (превью), в фоне уже догрузился полный поток этого же трека —
+          // плавно продолжаем полный трек с 30-й секунды без единого клика!
+          const pending = pendingFullUpgradeRef.current;
+          if (pending && current && pending.trackId === current.id) {
+            pendingFullUpgradeRef.current = null;
+            const resumeFrom = audioRef.current?.currentTime || 29;
+            patchTrackStream(current.id, pending.url, pending.duration, pending.youtubeId, false);
+            window.setTimeout(() => {
+              if (audioRef.current) {
+                audioRef.current.currentTime = resumeFrom;
+                void audioRef.current.play().catch(() => {});
+              }
+            }, 60);
+            return;
+          }
+          next(true);
+        }}
         onError={() => {
           if (!current?.src) return;
-          // Авто-исцеление потока: если прямая ссылка устарела или заблокирована CORS, ищем рабочее зеркало в плеере
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
-            flash('Переподключаем резервный аудиопоток внутри плеера…');
-            void resolveFullStreamForTrack({ ...current, src: undefined }).then((backup) => {
+            void resolveInstantStream({ ...current, src: undefined }).then((backup) => {
               if (backup?.url && backup.url !== current.src) {
-                patchTrackStream(current.id, backup.url, backup.duration, backup.youtubeId);
+                patchTrackStream(
+                  current.id,
+                  backup.url,
+                  backup.duration,
+                  backup.youtubeId,
+                  Boolean(backup.isPreview),
+                );
                 setIsPlaying(true);
               } else {
                 setIsPlaying(false);

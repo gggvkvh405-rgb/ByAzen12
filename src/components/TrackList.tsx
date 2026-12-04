@@ -1,6 +1,7 @@
 import { Heart, Pause, Play } from 'lucide-react';
 import type { Track } from '../lib/types';
 import { formatTime } from '../lib/format';
+import { prefetchTrackStream } from '../lib/sources';
 import { Equalizer } from './Equalizer';
 
 interface TrackListProps {
@@ -50,6 +51,7 @@ export function TrackList({
         return (
           <div
             key={track.id}
+            onMouseEnter={() => prefetchTrackStream(track)}
             className={`group grid grid-cols-[28px_52px_minmax(0,1fr)_40px] items-center gap-3 px-2 py-3 transition-colors sm:grid-cols-[32px_56px_minmax(0,1fr)_140px_64px_44px] sm:px-4 ${
               active ? 'bg-white/[0.055]' : 'hover:bg-white/[0.03]'
             }`}

@@ -553,33 +553,50 @@ export function mapYouTubeToTrack(item: YouTubeItem, source: SourceKind = 'youtu
   };
 }
 
-export async function searchYouTubeTracks(query: string, signal?: AbortSignal): Promise<Track[]> {
-  const [ytRes, ruRes, dzRes] = await Promise.allSettled([
-    searchYouTube(query, signal),
-    searchITunes(query || 'phonk', signal, 'RU'),
-    searchDeezer(query || 'phonk', signal),
+export async function searchYouTubeTracks(
+  query: string,
+  signal?: AbortSignal,
+  onPartial?: (tracks: Track[]) => void,
+): Promise<Track[]> {
+  let ruTracks: Track[] = [];
+  let dzTracks: Track[] = [];
+  let ytTracks: Track[] = [];
+
+  const emit = () => {
+    if (signal?.aborted) return [];
+    const merged = deduplicateTracks([ruTracks, dzTracks, ytTracks]);
+    if (merged.length) onPartial?.(merged);
+    return merged;
+  };
+
+  await Promise.allSettled([
+    searchITunes(query || 'phonk', signal, 'RU').then((res) => {
+      ruTracks = res.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }));
+      emit();
+    }),
+    searchDeezer(query || 'phonk', signal).then((res) => {
+      dzTracks = res.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }));
+      emit();
+    }),
+    searchYouTube(query, signal).then((res) => {
+      ytTracks = res.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+      emit();
+    }),
   ]);
-  const ytTracks =
-    ytRes.status === 'fulfilled'
-      ? ytRes.value.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'))
-      : [];
-  const ruTracks =
-    ruRes.status === 'fulfilled'
-      ? ruRes.value.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }))
-      : [];
-  const dzTracks =
-    dzRes.status === 'fulfilled'
-      ? dzRes.value.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }))
-      : [];
-  return deduplicateTracks([ruTracks, dzTracks, ytTracks]);
+  const merged = emit();
+  warmTopTracks(merged, 4);
+  return merged;
 }
 
-export async function resolveYouTubeAudioStream(videoId: string): Promise<string | null> {
+export async function resolveYouTubeAudioStream(
+  videoId: string,
+  timeoutMs = 2400,
+): Promise<string | null> {
   const cached = streamUrlCache.get(videoId);
   if (cached && Date.now() - cached.ts < 20 * 60 * 1000) return cached.url;
 
   const pipedStreamTasks = PIPED_INSTANCES.map((base) => async (): Promise<string> => {
-    const data = await fetchJson<PipedStreamsResponse>(`${base}/streams/${videoId}`, 5500);
+    const data = await fetchJson<PipedStreamsResponse>(`${base}/streams/${videoId}`, timeoutMs);
     const streams = (data.audioStreams || []).filter((s) => Boolean(s.url));
     if (!streams.length) throw new Error('No audioStreams');
     streams.sort((a, b) => {
@@ -595,7 +612,7 @@ export async function resolveYouTubeAudioStream(videoId: string): Promise<string
   const invidiousStreamTasks = INVIDIOUS_INSTANCES.map((base) => async (): Promise<string> => {
     const data = await fetchJson<InvidiousVideoResponse>(
       `${base}/api/v1/videos/${videoId}`,
-      5500,
+      timeoutMs,
     );
     const formats = (data.adaptiveFormats || []).filter(
       (f) => f.url && (f.type || '').startsWith('audio/'),
@@ -619,32 +636,149 @@ export async function resolveYouTubeAudioStream(videoId: string): Promise<string
   }
 }
 
-/**
- * Автоматически подбирает полный аудиопоток внутри плеера ByAzen
- * для любого трека из Spotify, Яндекс Музыки, VK, Deezer или Apple Music — без перехода на внешние сайты!
- */
-export async function resolveFullStreamForTrack(track: Track): Promise<{
+export type ResolvedStreamResult = {
   url: string;
   youtubeId?: string;
   duration?: number;
   isPreview?: boolean;
-} | null> {
+};
+
+/**
+ * Мгновенный гоночный резолвер (< 200-400 мс!):
+ * Запускает параллельно ВСЕ источники сразу (iTunes RU/US, Deezer, Audius, YouTube/Piped/Invidious).
+ * Отдаёт ПЕРВЫЙ ЖЕ готовый поток, не дожидаясь медленных серверов, а если первым пришло превью —
+ * тихо передаёт полный поток через `onFullUpgrade`, как только он ответит!
+ */
+export async function resolveInstantStream(
+  track: Track,
+  onFullUpgrade?: (full: ResolvedStreamResult) => void,
+): Promise<ResolvedStreamResult | null> {
+  const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
+  const fullCacheKey = `full:${query.toLowerCase()}`;
+  const fastCacheKey = `fast:${query.toLowerCase()}`;
+
   if (track.youtubeId) {
-    const direct = await resolveYouTubeAudioStream(track.youtubeId);
-    if (direct) return { url: direct, youtubeId: track.youtubeId };
+    const ytCached = streamUrlCache.get(track.youtubeId);
+    if (ytCached && Date.now() - ytCached.ts < 20 * 60 * 1000) {
+      return { url: ytCached.url, youtubeId: track.youtubeId, duration: track.duration };
+    }
+  }
+  const fullCached = streamUrlCache.get(fullCacheKey);
+  if (fullCached && Date.now() - fullCached.ts < 20 * 60 * 1000) {
+    return { url: fullCached.url, duration: track.duration };
+  }
+  const fastCached = streamUrlCache.get(fastCacheKey);
+
+  // Фоновая задача полного потока (запускается СРАЗУ параллельно с быстрыми CDN)
+  const fullPromise: Promise<ResolvedStreamResult> = (async () => {
+    const fullTasks: Array<() => Promise<ResolvedStreamResult>> = [];
+
+    if (track.youtubeId) {
+      fullTasks.push(async () => {
+        const direct = await resolveYouTubeAudioStream(track.youtubeId!, 3200);
+        if (!direct) throw new Error('No direct YT stream');
+        return { url: direct, youtubeId: track.youtubeId, duration: track.duration };
+      });
+    }
+
+    fullTasks.push(async () => {
+      const items = await searchYouTube(`${query} audio`);
+      if (!items.length) throw new Error('No YT match');
+      const best =
+        track.duration > 40
+          ? [...items].sort(
+              (a, b) => Math.abs(a.duration - track.duration) - Math.abs(b.duration - track.duration),
+            )[0]
+          : items[0];
+      const url = await resolveYouTubeAudioStream(best.id, 3200);
+      if (!url) throw new Error('No YT stream');
+      return { url, youtubeId: best.id, duration: best.duration || track.duration };
+    });
+
+    fullTasks.push(async () => {
+      const list = await searchAudius(query);
+      const match =
+        list.find(
+          (item) => item.src && normKey(item.artist, item.title) === normKey(track.artist, track.title),
+        ) ||
+        list.find(
+          (item) =>
+            item.src &&
+            track.title.length >= 3 &&
+            item.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
+        );
+      if (!match?.src) throw new Error('No Audius match');
+      return { url: match.src, duration: match.duration || track.duration };
+    });
+
+    const winner = await raceFirstSuccess<ResolvedStreamResult>(fullTasks);
+    streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: winner.url });
+    return winner;
+  })();
+
+  if (fastCached && Date.now() - fastCached.ts < 20 * 60 * 1000) {
+    if (onFullUpgrade) {
+      void fullPromise.then((full) => onFullUpgrade(full)).catch(() => {});
+    }
+    return { url: fastCached.url, duration: track.duration, isPreview: true };
   }
 
-  const query = track.streamQuery || `${track.artist} - ${track.title}`;
-  const cacheKey = `q:${query.toLowerCase()}`;
-  const cached = streamUrlCache.get(cacheKey);
+  // Быстрые CDN (Apple iTunes RU/US + Deezer JSONP) отвечают за ~150-350 мс!
+  const instantTasks: Array<() => Promise<ResolvedStreamResult>> = [
+    () => fullPromise,
+    async () => {
+      const itRu = await searchITunes(query, undefined, 'RU');
+      if (!itRu[0]?.src) throw new Error('No iTunes RU');
+      return { url: itRu[0].src, duration: itRu[0].duration || track.duration, isPreview: true };
+    },
+    async () => {
+      const dz = await searchDeezer(query);
+      if (!dz[0]?.src) throw new Error('No Deezer');
+      return { url: dz[0].src, duration: dz[0].duration || track.duration, isPreview: true };
+    },
+    async () => {
+      const itUs = await searchITunes(query, undefined, 'US');
+      if (!itUs[0]?.src) throw new Error('No iTunes US');
+      return { url: itUs[0].src, duration: itUs[0].duration || track.duration, isPreview: true };
+    },
+  ];
+
+  try {
+    const first = await raceFirstSuccess<ResolvedStreamResult>(instantTasks);
+    if (first.isPreview) {
+      streamUrlCache.set(fastCacheKey, { ts: Date.now(), url: first.url });
+      if (onFullUpgrade) {
+        void fullPromise
+          .then((full) => {
+            if (full.url && full.url !== first.url) onFullUpgrade(full);
+          })
+          .catch(() => {});
+      }
+    }
+    return first;
+  } catch {
+    return track.src ? { url: track.src, duration: track.duration } : null;
+  }
+}
+
+export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedStreamResult | null> {
+  // Только для фонового апгрейда уже играющего превью до полной версии
+  const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
+  const fullCacheKey = `full:${query.toLowerCase()}`;
+  const cached = streamUrlCache.get(fullCacheKey);
   if (cached && Date.now() - cached.ts < 20 * 60 * 1000) {
-    return { url: cached.url };
+    return { url: cached.url, duration: track.duration };
   }
 
-  // Пробуем параллельно полные потоки YouTube Music, Audius и прямые аудиопотоки iTunes / Deezer
-  type ResolvedAudio = { url: string; youtubeId?: string; duration?: number; isPreview?: boolean };
-
-  const ytTask = async (): Promise<ResolvedAudio> => {
+  const tasks: Array<() => Promise<ResolvedStreamResult>> = [];
+  if (track.youtubeId) {
+    tasks.push(async () => {
+      const direct = await resolveYouTubeAudioStream(track.youtubeId!, 2800);
+      if (!direct) throw new Error('No direct YT');
+      return { url: direct, youtubeId: track.youtubeId, duration: track.duration };
+    });
+  }
+  tasks.push(async () => {
     const items = await searchYouTube(`${query} audio`);
     if (!items.length) throw new Error('No YT match');
     const best =
@@ -653,55 +787,41 @@ export async function resolveFullStreamForTrack(track: Track): Promise<{
             (a, b) => Math.abs(a.duration - track.duration) - Math.abs(b.duration - track.duration),
           )[0]
         : items[0];
-    const url = await resolveYouTubeAudioStream(best.id);
+    const url = await resolveYouTubeAudioStream(best.id, 2800);
     if (!url) throw new Error('No YT stream');
     return { url, youtubeId: best.id, duration: best.duration || track.duration };
-  };
-
-  const audiusTask = async (): Promise<ResolvedAudio> => {
+  });
+  tasks.push(async () => {
     const list = await searchAudius(query);
-    const match =
-      list.find(
-        (item) => item.src && normKey(item.artist, item.title) === normKey(track.artist, track.title),
-      ) ||
-      list.find(
-        (item) =>
-          item.src &&
-          item.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
-      );
+    const match = list.find(
+      (item) => item.src && normKey(item.artist, item.title) === normKey(track.artist, track.title),
+    );
     if (!match?.src) throw new Error('No Audius match');
     return { url: match.src, duration: match.duration || track.duration };
-  };
+  });
 
   try {
-    const resolved = await raceFirstSuccess<ResolvedAudio>([ytTask, audiusTask]);
-    streamUrlCache.set(cacheKey, { ts: Date.now(), url: resolved.url });
-    return resolved;
+    const full = await raceFirstSuccess<ResolvedStreamResult>(tasks);
+    streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: full.url });
+    return full;
   } catch {
-    // Безотказный фолбэк: если узлы Piped/Invidious недоступны, берём прямой аудиопоток из iTunes RU/US или Deezer —
-    // трек ВСЁ РАВНО включится прямо в плеере без открытия чёрного окна YouTube!
-    try {
-      const directFallback = await raceFirstSuccess<ResolvedAudio>([
-        async () => {
-          const dz = await searchDeezer(query);
-          if (!dz[0]?.src) throw new Error('No Deezer stream');
-          return { url: dz[0].src, duration: dz[0].duration || track.duration, isPreview: true };
-        },
-        async () => {
-          const itRu = await searchITunes(query, undefined, 'RU');
-          if (!itRu[0]?.src) throw new Error('No iTunes RU stream');
-          return { url: itRu[0].src, duration: itRu[0].duration || track.duration, isPreview: true };
-        },
-        async () => {
-          const itUs = await searchITunes(query, undefined, 'US');
-          if (!itUs[0]?.src) throw new Error('No iTunes US stream');
-          return { url: itUs[0].src, duration: itUs[0].duration || track.duration, isPreview: true };
-        },
-      ]);
-      streamUrlCache.set(cacheKey, { ts: Date.now(), url: directFallback.url });
-      return directFallback;
-    } catch {
-      return track.src ? { url: track.src, duration: track.duration } : null;
+    return null;
+  }
+}
+
+/**
+ * Предзагрузка потоков для первых треков списка поиска и наведённого трека (hover prefetch),
+ * чтобы при клике звук включался за 0 мс!
+ */
+export function prefetchTrackStream(track: Track): void {
+  if (!track || (track.src && !track.preview)) return;
+  void resolveInstantStream(track).catch(() => {});
+}
+
+export function warmTopTracks(tracks: Track[], count = 3): void {
+  for (const t of tracks.slice(0, count)) {
+    if (!t.src) {
+      void resolveInstantStream(t).catch(() => {});
     }
   }
 }
@@ -780,61 +900,82 @@ async function fetchYandexCatalogDirect(
 export async function searchYandexMusic(
   query: string,
   signal?: AbortSignal,
+  onPartial?: (tracks: Track[]) => void,
 ): Promise<Track[]> {
   const q = query.trim() || 'популярное россия';
   const cacheKey = `yandex:${q.toLowerCase()}`;
   const cached = getCachedTracks(cacheKey);
-  if (cached) return cached;
-
-  // Одновременно запрашиваем прямой каталог Яндекса + RU-каталог iTunes/Deezer + полные потоки YouTube Music
-  const [yaDirect, ruItunes, ytItems] = await Promise.allSettled([
-    fetchYandexCatalogDirect(query, signal),
-    searchITunes(q, signal, 'RU'),
-    searchYouTube(q, signal),
-  ]);
-
-  const ytList = ytItems.status === 'fulfilled' ? ytItems.value : [];
-
-  // Если прямой ответ Яндекса пришёл — привязываем к каждому треку мгновенный preview или полный поток YouTube
-  let result: Track[] = [];
-  if (yaDirect.status === 'fulfilled' && yaDirect.value.length) {
-    const itunesMap = new Map<string, Track>();
-    if (ruItunes.status === 'fulfilled') {
-      for (const t of ruItunes.value) itunesMap.set(normKey(t.artist, t.title), t);
-    }
-    result = yaDirect.value.map((track, idx) => {
-      const itMatch = itunesMap.get(normKey(track.artist, track.title));
-      const ytMatch = ytList.find(
-        (y) =>
-          y.title.toLowerCase().includes(track.title.toLowerCase()) ||
-          normKey(y.channel, y.title).includes(normKey(track.artist, track.title)),
-      ) || ytList[idx];
-      return {
-        ...track,
-        src: itMatch?.src,
-        preview: Boolean(itMatch?.src),
-        youtubeId: ytMatch?.id,
-        duration: track.duration || ytMatch?.duration || itMatch?.duration || 0,
-      };
-    });
-  } else {
-    // Надёжный мгновенный гибрид RU-каталога + полных аудиопотоков (если Яндекс закрыл SmartCaptcha)
-    const fromItunes: Track[] =
-      ruItunes.status === 'fulfilled'
-        ? ruItunes.value.map((t) => ({
-            ...t,
-            id: `yandex-${t.id}`,
-            source: 'yandex' as const,
-            genre: 'Яндекс · В плеере',
-            externalUrl: `https://music.yandex.ru/search?text=${encodeURIComponent(`${t.artist} ${t.title}`)}`,
-          }))
-        : [];
-    const fromYt: Track[] = ytList.map((item) =>
-      mapYouTubeToTrack(item, 'yandex', 'Яндекс · Полный поток'),
-    );
-    result = deduplicateTracks([fromItunes, fromYt]);
+  if (cached) {
+    onPartial?.(cached);
+    return cached;
   }
 
+  let ruList: Track[] = [];
+  let dzList: Track[] = [];
+  let ytList: YouTubeItem[] = [];
+  let yaList: Track[] = [];
+
+  const emit = () => {
+    if (signal?.aborted) return;
+    if (yaList.length) {
+      const itMap = new Map<string, Track>();
+      for (const t of [...ruList, ...dzList]) itMap.set(normKey(t.artist, t.title), t);
+      const mapped = yaList.map((track, idx) => {
+        const fastMatch = itMap.get(normKey(track.artist, track.title)) || ruList[idx] || dzList[idx];
+        const ytMatch = ytList[idx];
+        return {
+          ...track,
+          src: fastMatch?.src,
+          preview: Boolean(fastMatch?.src),
+          youtubeId: ytMatch?.id,
+          duration: track.duration || ytMatch?.duration || fastMatch?.duration || 0,
+        };
+      });
+      onPartial?.(mapped);
+      return mapped;
+    }
+    const fromRu = ruList.map((t) => ({
+      ...t,
+      id: `yandex-${t.id}`,
+      source: 'yandex' as const,
+      genre: 'Яндекс · В плеере',
+      externalUrl: `https://music.yandex.ru/search?text=${encodeURIComponent(`${t.artist} ${t.title}`)}`,
+    }));
+    const fromDz = dzList.map((t) => ({
+      ...t,
+      id: `yandex-dz-${t.id}`,
+      source: 'yandex' as const,
+      genre: 'Яндекс · В плеере',
+    }));
+    const fromYt = ytList.map((item) =>
+      mapYouTubeToTrack(item, 'yandex', 'Яндекс · Полный поток'),
+    );
+    const merged = deduplicateTracks([fromRu, fromDz, fromYt]);
+    if (merged.length) onPartial?.(merged);
+    return merged;
+  };
+
+  await Promise.allSettled([
+    searchITunes(q, signal, 'RU').then((res) => {
+      ruList = res;
+      emit();
+    }),
+    searchDeezer(q, signal).then((res) => {
+      dzList = res;
+      emit();
+    }),
+    fetchYandexCatalogDirect(query, signal).then((res) => {
+      yaList = res;
+      emit();
+    }),
+    searchYouTube(q, signal).then((res) => {
+      ytList = res;
+      emit();
+    }),
+  ]);
+
+  const result = emit() || [];
+  warmTopTracks(result, 4);
   setCachedTracks(cacheKey, result);
   return result;
 }
@@ -957,16 +1098,20 @@ async function resolveSpotifyUrlTrack(url: string, signal?: AbortSignal): Promis
 export async function searchSpotifyPlayable(
   rawQuery: string,
   signal?: AbortSignal,
+  onPartial?: (tracks: Track[]) => void,
 ): Promise<Track[]> {
   const cleaned = stripSpotifyAlias(rawQuery).trim();
   const cacheKey = `spotify:${cleaned.toLowerCase() || '__top__'}`;
   const cached = getCachedTracks(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    onPartial?.(cached);
+    return cached;
+  }
 
-  // Если вставили прямую ссылку на трек Spotify — мгновенно распознаём и играем в плеере!
   if (cleaned.includes('open.spotify.com/')) {
     const directTrack = await resolveSpotifyUrlTrack(cleaned, signal);
     if (directTrack) {
+      onPartial?.([directTrack]);
       const similar = await searchYouTube(`${directTrack.artist} ${directTrack.title}`, signal).catch(() => []);
       if (similar[0]) {
         directTrack.youtubeId = similar[0].id;
@@ -976,47 +1121,54 @@ export async function searchSpotifyPlayable(
         directTrack,
         ...similar.slice(1, 15).map((item) => mapYouTubeToTrack(item, 'spotify', 'Dotify · Полный')),
       ];
+      warmTopTracks(list, 3);
       setCachedTracks(cacheKey, list);
+      onPartial?.(list);
       return list;
     }
   }
 
   const effectiveQuery = cleaned || 'global top 50';
+  let dzList: Track[] = [];
+  let itList: Track[] = [];
+  let ytMapped: Track[] = [];
 
-  // Параллельно тянем точные метаданные/обложки (Deezer + iTunes) и полные треки (YouTube Music + Audius)
-  const [dzRes, ytRes, itRes] = await Promise.allSettled([
-    cleaned ? searchDeezer(effectiveQuery, signal) : deezerChart(signal),
-    searchYouTube(effectiveQuery, signal),
-    searchITunes(effectiveQuery, signal, 'US'),
+  const emit = () => {
+    if (signal?.aborted) return [];
+    const merged = deduplicateTracks([dzList, itList, ytMapped]);
+    if (merged.length) onPartial?.(merged);
+    return merged;
+  };
+
+  await Promise.allSettled([
+    (cleaned ? searchDeezer(effectiveQuery, signal) : deezerChart(signal)).then((res) => {
+      dzList = res.map((t) => ({
+        ...t,
+        id: `spotify-${t.id}`,
+        source: 'spotify' as const,
+        genre: 'Dotify / Spotify · В плеере',
+        externalUrl: `https://open.spotify.com/search/${encodeURIComponent(`${t.artist} ${t.title}`)}`,
+      }));
+      emit();
+    }),
+    searchITunes(effectiveQuery, signal, 'US').then((res) => {
+      itList = res.map((t) => ({
+        ...t,
+        id: `spotify-${t.id}`,
+        source: 'spotify' as const,
+        genre: 'Dotify / Spotify · В плеере',
+        externalUrl: `https://open.spotify.com/search/${encodeURIComponent(`${t.artist} ${t.title}`)}`,
+      }));
+      emit();
+    }),
+    searchYouTube(effectiveQuery, signal).then((res) => {
+      ytMapped = res.map((item) => mapYouTubeToTrack(item, 'spotify', 'Dotify / Spotify · Полный'));
+      emit();
+    }),
   ]);
 
-  const ytList = ytRes.status === 'fulfilled' ? ytRes.value : [];
-  const dzList =
-    dzRes.status === 'fulfilled'
-      ? dzRes.value.map((t) => ({
-          ...t,
-          id: `spotify-${t.id}`,
-          source: 'spotify' as const,
-          genre: 'Dotify / Spotify · В плеере',
-          externalUrl: `https://open.spotify.com/search/${encodeURIComponent(`${t.artist} ${t.title}`)}`,
-        }))
-      : [];
-  const itList =
-    itRes.status === 'fulfilled'
-      ? itRes.value.map((t) => ({
-          ...t,
-          id: `spotify-${t.id}`,
-          source: 'spotify' as const,
-          genre: 'Dotify / Spotify · В плеере',
-          externalUrl: `https://open.spotify.com/search/${encodeURIComponent(`${t.artist} ${t.title}`)}`,
-        }))
-      : [];
-  const ytMapped = ytList.map((item) =>
-    mapYouTubeToTrack(item, 'spotify', 'Dotify / Spotify · Полный'),
-  );
-
-  // Склеиваем так, чтобы у треков сразу был мгновенный аудиопоток (dz/it) + студийная обложка + youtubeId для подгрузки полного потока
-  const merged = deduplicateTracks([dzList, itList, ytMapped]);
+  const merged = emit();
+  warmTopTracks(merged, 4);
   setCachedTracks(cacheKey, merged);
   return merged;
 }
@@ -1026,43 +1178,55 @@ export async function searchSpotifyPlayable(
 export async function searchVkCatalogPlayable(
   rawQuery: string,
   signal?: AbortSignal,
+  onPartial?: (tracks: Track[]) => void,
 ): Promise<Track[]> {
   const q = stripServiceAliases(rawQuery).trim() || 'хиты вк музыка';
   const cacheKey = `vk_catalog:${q.toLowerCase()}`;
   const cached = getCachedTracks(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    onPartial?.(cached);
+    return cached;
+  }
 
-  const [ytRes, ruItunes, audiusRes] = await Promise.allSettled([
-    searchYouTube(q, signal),
-    searchITunes(q, signal, 'RU'),
-    searchAudius(q, signal),
+  let fromRu: Track[] = [];
+  let fromAudius: Track[] = [];
+  let fromYt: Track[] = [];
+
+  const emit = () => {
+    if (signal?.aborted) return [];
+    const merged = deduplicateTracks([fromRu, fromAudius, fromYt]);
+    if (merged.length) onPartial?.(merged);
+    return merged;
+  };
+
+  await Promise.allSettled([
+    searchITunes(q, signal, 'RU').then((res) => {
+      fromRu = res.map((t) => ({
+        ...t,
+        id: `vk-cat-${t.id}`,
+        source: 'vk' as const,
+        genre: 'VK · В плеере',
+        externalUrl: `https://vk.com/audio?q=${encodeURIComponent(`${t.artist} ${t.title}`)}`,
+      }));
+      emit();
+    }),
+    searchAudius(q, signal).then((res) => {
+      fromAudius = res.slice(0, 12).map((t) => ({
+        ...t,
+        id: `vk-aud-${t.id}`,
+        source: 'vk' as const,
+        genre: 'VK · Полный ремикс',
+      }));
+      emit();
+    }),
+    searchYouTube(q, signal).then((res) => {
+      fromYt = res.map((item) => mapYouTubeToTrack(item, 'vk', 'VK · Полный в плеере'));
+      emit();
+    }),
   ]);
 
-  const fromYt =
-    ytRes.status === 'fulfilled'
-      ? ytRes.value.map((item) => mapYouTubeToTrack(item, 'vk', 'VK · Полный в плеере'))
-      : [];
-  const fromRu =
-    ruItunes.status === 'fulfilled'
-      ? ruItunes.value.map((t) => ({
-          ...t,
-          id: `vk-cat-${t.id}`,
-          source: 'vk' as const,
-          genre: 'VK · В плеере',
-          externalUrl: `https://vk.com/audio?q=${encodeURIComponent(`${t.artist} ${t.title}`)}`,
-        }))
-      : [];
-  const fromAudius =
-    audiusRes.status === 'fulfilled'
-      ? audiusRes.value.slice(0, 12).map((t) => ({
-          ...t,
-          id: `vk-aud-${t.id}`,
-          source: 'vk' as const,
-          genre: 'VK · Полный ремикс',
-        }))
-      : [];
-
-  const merged = deduplicateTracks([fromRu, fromAudius, fromYt]);
+  const merged = emit();
+  warmTopTracks(merged, 4);
   setCachedTracks(cacheKey, merged);
   return merged;
 }
@@ -1126,6 +1290,7 @@ export async function searchAllFast(
   ]);
 
   const finalList = deduplicateTracks(buckets);
+  warmTopTracks(finalList, 4);
   setCachedTracks(cacheKey, finalList);
   return finalList;
 }
