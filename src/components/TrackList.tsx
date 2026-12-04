@@ -25,6 +25,7 @@ const sourceLabel: Record<Track['source'], string> = {
   spotify: 'DOTIFY',
   yandex: 'ЯНДЕКС',
   vk: 'VK',
+  soundcloud: 'SOUNDCLOUD',
 };
 
 export function TrackList({

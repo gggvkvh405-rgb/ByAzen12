@@ -1,6 +1,7 @@
 import type { OnlineSource, SourceKind, Track, YouTubeItem } from './types';
 import { makeCover } from './cover';
 import { isLikelyAudioUrl, nativeAudioDownload, hitmoBridgeUrl } from './downloads';
+import { searchSoundCloudFull } from './soundcloud';
 
 const DEEZER = 'https://api.deezer.com';
 const ITUNES = 'https://itunes.apple.com/search';
@@ -1631,6 +1632,21 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
     };
   });
 
+  // 0b) SoundCloud — прямая progressive-MP3 выдача: русская андеграунд-сцена, madk1d, релизы.
+  tasks.push(async () => {
+    const sd = await searchSoundCloudFull(query);
+    const match =
+      sd.find((x) => normKey(x.artist, x.title) === normKey(track.artist, track.title)) ||
+      sd.find(
+        (x) =>
+          x.title.toLowerCase().includes(track.title.toLowerCase().slice(0, Math.min(10, track.title.length))) &&
+          track.title.length >= 3,
+      ) ||
+      sd[0];
+    if (!match?.src) throw new Error('No SoundCloud match');
+    return { url: match.src, duration: match.duration || track.duration, cover: match.cover, isPreview: false };
+  });
+
   // 1) Мгновенные прямые 320kbps потоки JioSaavn (работают напрямую без YouTube!)
   tasks.push(async () => {
     const saavn = await searchSaavnFull(query);
@@ -2284,7 +2300,7 @@ export async function searchAllFast(
     return sp;
   }
 
-  const buckets: Track[][] = [[], [], [], [], [], [], []];
+  const buckets: Track[][] = [[], [], [], [], [], [], [], []];
   const pushUpdate = () => {
     if (signal?.aborted) return;
     const merged = deduplicateTracks(buckets);
@@ -2294,6 +2310,10 @@ export async function searchAllFast(
   await Promise.allSettled([
     searchHitmoFull(q, signal, 'spotify', 'Турбо · Полный MP3').then((res) => {
       buckets[6] = res;
+      pushUpdate();
+    }),
+    searchSoundCloudFull(q).then((res) => {
+      buckets[7] = res;
       pushUpdate();
     }),
     searchSaavnFull(q, signal, 'spotify').then((res) => {

@@ -7,7 +7,8 @@ export type SourceKind =
   | 'youtube'
   | 'spotify'
   | 'yandex'
-  | 'vk';
+  | 'vk'
+  | 'soundcloud';
 
 export interface Track {
   id: string;

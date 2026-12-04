@@ -9,8 +9,9 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
  * Разрешены только хосты Hitmo-семейства и аудио-CDN deliciousoranges/deliciouspeaches.
  */
 const HITMO_HOST = /^([a-z0-9-]+\.)*(hitmo(x|z)?\.(com|net|org|me)|deliciousoranges\.com|deliciouspeaches\.com)$/i;
+const SC_HOST = /^([a-z0-9-]+\.)*(soundcloud\.com|sndcdn\.com)$/i;
 
-function hitmoAudioProxy(): Plugin {
+function makeAudioProxy(route: string, hostRe: RegExp, refererBase?: string): Plugin {
   const handler = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
     try {
       const reqUrl = new URL(req.url || '', 'http://localhost');
@@ -23,7 +24,7 @@ function hitmoAudioProxy(): Plugin {
         res.end('bad url');
         return;
       }
-      if (parsed.protocol !== 'https:' || !HITMO_HOST.test(parsed.hostname)) {
+      if (parsed.protocol !== 'https:' || !hostRe.test(parsed.hostname)) {
         res.statusCode = 403;
         res.end('host not allowed');
         return;
@@ -31,8 +32,8 @@ function hitmoAudioProxy(): Plugin {
       const rangeHeader = (req.headers.range as string | undefined)?.trim();
       const upstream = await fetch(parsed.toString(), {
         headers: {
-          Referer: `${parsed.protocol}//${parsed.host}/`,
-          Origin: `${parsed.protocol}//${parsed.host}`,
+          Referer: refererBase ? `${refererBase}/` : `${parsed.protocol}//${parsed.host}/`,
+          Origin: refererBase ?? `${parsed.protocol}//${parsed.host}`,
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8',
@@ -63,14 +64,22 @@ function hitmoAudioProxy(): Plugin {
     }
   };
   return {
-    name: 'byazen-hitmo-proxy',
+    name: `byazen-audio-proxy-${route.replace(/\\/g, '')}`,
     configureServer(server) {
-      server.middlewares.use('/__hitmo__', handler);
+      server.middlewares.use(route, handler);
     },
     configurePreviewServer(server) {
-      server.middlewares.use('/__hitmo__', handler);
+      server.middlewares.use(route, handler);
     },
   };
+}
+
+function hitmoAudioProxy(): Plugin {
+  return makeAudioProxy('/__hitmo__', HITMO_HOST);
+}
+
+function soundcloudProxy(): Plugin {
+  return makeAudioProxy('/__sc__', SC_HOST, 'https://soundcloud.com');
 }
 
 export default defineConfig({
@@ -83,7 +92,7 @@ export default defineConfig({
     host: '0.0.0.0',
     allowedHosts: true,
   },
-  plugins: [react(), viteSingleFile(), hitmoAudioProxy()],
+  plugins: [react(), viteSingleFile(), hitmoAudioProxy(), soundcloudProxy()],
   build: {
     target: 'es2020',
     cssCodeSplit: false,

@@ -68,6 +68,7 @@ import {
   searchYouTube,
   searchYouTubeTracks,
 } from './lib/sources';
+import { searchSoundCloudFull } from './lib/soundcloud';
 import {
   VK_KEYS,
   VK_LIMITATION_TEXT,
@@ -483,20 +484,23 @@ export default function App() {
             const finalUrl = await resolveHitmoStreamUrl(best.src);
             return finalUrl ? [{ ...best, src: finalUrl }] : [];
           }),
-        ]).then(([ytRes, svRes, auRes, jmRes, hmRes]) => {
+          searchSoundCloudFull(query),
+        ]).then(([ytRes, svRes, auRes, jmRes, hmRes, scRes]) => {
           const directYt = ytRes.status === 'fulfilled' ? ytRes.value : null;
           const svList = svRes.status === 'fulfilled' ? svRes.value : [];
           const auList = auRes.status === 'fulfilled' ? auRes.value : [];
           const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
           const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
-          const altUrl = directYt || hmList[0]?.src || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
+          const scList: Track[] = scRes.status === 'fulfilled' ? scRes.value : [];
+          const altUrl = directYt || hmList[0]?.src || scList[0]?.src || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
           const altDur =
             hmList[0]?.duration ||
+            scList[0]?.duration ||
             svList[0]?.duration ||
             auList[0]?.duration ||
             jmList[0]?.duration ||
             current.duration;
-          const altCover = hmList[0]?.cover;
+          const altCover = hmList[0]?.cover || scList[0]?.cover;
           if (altUrl) {
             patchTrackStream(current.id, altUrl, altDur, videoId, false, altCover);
             setIsPlaying(true);
@@ -1021,15 +1025,18 @@ export default function App() {
                 );
                 return resolved.filter((r) => Boolean(r.src));
               }),
-            ]).then(([svRes, auRes, jmRes, ytRes, hmRes]) => {
+              searchSoundCloudFull(query),
+            ]).then(([svRes, auRes, jmRes, ytRes, hmRes, scRes]) => {
               const svList = svRes.status === 'fulfilled' ? svRes.value : [];
               const auList = auRes.status === 'fulfilled' ? auRes.value : [];
               const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
               const ytDirect = ytRes.status === 'fulfilled' ? ytRes.value : null;
               const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
+              const scList: Track[] = scRes.status === 'fulfilled' ? scRes.value : [];
               const candidates = [
                 ytDirect,
                 ...hmList.map((t) => t.src),
+                ...scList.map((t) => t.src),
                 ...svList.map((t) => t.src),
                 ...auList.map((t) => t.src),
                 ...jmList.map((t) => t.src),
