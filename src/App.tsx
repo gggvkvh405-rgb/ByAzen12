@@ -46,6 +46,7 @@ import {
   streamBridgeUrl,
   toggleAppFullscreen,
 } from './lib/downloads';
+import { proxyAudioCandidates, unwrapProxyUrl } from './lib/proxyAudio';
 import { getOfflineTrackUrl } from './lib/synth';
 import { ytAudioEngine } from './lib/ytAudioEngine';
 import {
@@ -309,6 +310,7 @@ export default function App() {
   // в exe каждый найденный URL играет через нативный мост byazen.app/stream/<b64>.
   const fallbackBurnedRef = useRef(new Map<string, Set<string>>());
   const fallbackInFlightRef = useRef(new Set<string>());
+  const proxyAttemptsRef = useRef(new Map<string, number>());
   const runCrossSourceFallback = useCallback(
     (track: Track, failedSrc?: string | null) => {
       if (!track?.id) return;
@@ -316,6 +318,21 @@ export default function App() {
       fallbackInFlightRef.current.add(track.id);
       logDiag(`fallback[${track.id}] старт (завис сгорело: ${(failedSrc || '').slice(0, 60)})`);
       invalidateCachedStream(track);
+      // Фаза A: тот же файл через публичные прокси (bypass CDN-блокировок VPN). Максимум 3 попытки на CDN-URL.
+      const failedRaw = (failedSrc || '').trim();
+      if (failedRaw && /^https:\/\//i.test(failedRaw) && !failedRaw.startsWith('https://byazen.app/')) {
+        const base = unwrapProxyUrl(failedRaw) ?? failedRaw;
+        const attempts = proxyAttemptsRef.current.get(base) ?? 0;
+        const cand = proxyAudioCandidates(base)[attempts];
+        if (cand) {
+          proxyAttemptsRef.current.set(base, attempts + 1);
+          logDiag(`fallback[${track.id}] фаза A #${attempts + 1}: тот же файл через прокси (${(() => { try { return new URL(cand).host; } catch { return cand; } })()})`);
+          patchTrackStream(track.id, cand, track.duration, track.youtubeId, false, track.cover);
+          setIsPlaying(true);
+          fallbackInFlightRef.current.delete(track.id);
+          return;
+        }
+      }
       const burned = fallbackBurnedRef.current.get(track.id) ?? new Set<string>();
       const failed = (failedSrc || '').trim();
       if (failed) burned.add(failed);
