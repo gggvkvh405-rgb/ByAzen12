@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -507,6 +508,114 @@ static AudioFetchResult winhttp_fetch_audio(
   return result;
 }
 
+// ===== Нативный streaming-мост: скачивание в фоновом потоке + ответ на UI-потоке =====
+// Chromium на <audio src> шлёт один открытый Range (bytes=0-) или вовсе без Range.
+// Если качать даже 1 МБ синхронно, WebResourceRequested блокирует окно («Не отвечает»).
+// Поэтому: deferral снимает блокировку, байты качает рабочий поток, а put_Response и
+// ICoreWebView2Deferral::Complete вызываются строго на UI-потоке через PostMessage.
+constexpr UINT kByAzenWmStreamResponse = WM_APP + 0x4B;  // 'K'
+static WNDPROC s_byazenOrigWndProc = nullptr;
+static HWND s_byazenHostHwnd = nullptr;
+
+struct StreamOutcome {
+  ICoreWebView2Environment *env = nullptr;                     // AddRef'd
+  ICoreWebView2WebResourceRequestedEventArgs *args = nullptr;  // AddRef'd
+  ICoreWebView2Deferral *deferral = nullptr;                   // AddRef'd
+  HWND hwnd = nullptr;
+  std::string target;
+  std::string referer;
+  std::string rangeSpec;
+  bool ok = false;
+  int status = 200;
+  std::string contentRange;
+  std::vector<unsigned char> body;
+};
+
+// Единственный создатель ответа WebResourceResponse (общий для обоих путей)
+static HRESULT stream_respond(ICoreWebView2Environment *env, ICoreWebView2WebResourceRequestedEventArgs *args,
+                              int statusCode, const wchar_t *reason, const std::string &contentType,
+                              const std::vector<unsigned char> &body, const std::string &contentRange) {
+  if (!env || !args) return E_POINTER;
+  IStream *stream = SHCreateMemStream(body.empty() ? nullptr : body.data(), static_cast<UINT>(body.size()));
+  if (!stream) return E_FAIL;
+  std::wstring headers = L"Content-Type: " + webview::detail::widen_string(contentType) +
+                         L"\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\n";
+  if (!contentRange.empty()) {
+    headers += L"Content-Range: " + webview::detail::widen_string(contentRange) + L"\r\n";
+  }
+  ICoreWebView2WebResourceResponse *response = nullptr;
+  HRESULT hr = env->CreateWebResourceResponse(stream, statusCode, reason, headers.c_str(), &response);
+  stream->Release();
+  if (SUCCEEDED(hr) && response) {
+    hr = args->put_Response(response);
+    response->Release();
+  }
+  return hr;
+}
+
+// Если 206 пришёл без Content-Range, синтезируем (RFC 7233 разрешает bytes A-B/*)
+static std::string synth_content_range(const std::string &rangeSpec, size_t bodySize) {
+  long long rs = 0, re = 0;
+  if (bodySize == 0 || !parse_byte_range(rangeSpec, rs, re)) return std::string();
+  re = rs + static_cast<long long>(bodySize) - 1;
+  return "bytes " + std::to_string(rs) + "-" + std::to_string(re) + "/*";
+}
+
+// Финализация на UI-потоке: создаём ответ, кладём в args, закрываем deferral
+static void finalize_stream_outcome(StreamOutcome *out) {
+  if (!out) return;
+  if (out->env && out->args) {
+    if (!out->ok) {
+      std::vector<unsigned char> empty;
+      stream_respond(out->env, out->args, 404, L"Not Found", "text/plain; charset=utf-8", empty, "");
+    } else if (out->status == 206) {
+      stream_respond(out->env, out->args, 206, L"Partial Content", "audio/mpeg", out->body, out->contentRange);
+    } else {
+      stream_respond(out->env, out->args, 200, L"OK", "audio/mpeg", out->body, "");
+    }
+  }
+  if (out->deferral) out->deferral->Complete();
+  if (out->env) out->env->Release();
+  if (out->args) out->args->Release();
+  if (out->deferral) out->deferral->Release();
+  delete out;
+}
+
+// Рабочий поток: ТОЛЬКО WinHTTP, без COM (COM трогаем на UI-потоке)
+static void fetch_stream_background(StreamOutcome *out) {
+  AudioFetchResult res = winhttp_fetch_audio(out->target, out->referer, out->rangeSpec);
+  out->body.assign(res.body.begin(), res.body.end());
+  if (res.ok) {
+    out->ok = true;
+    if (res.status == 206) {
+      out->status = 206;
+      out->contentRange = !res.contentRange.empty()
+                              ? res.contentRange
+                              : synth_content_range(out->rangeSpec, out->body.size());
+    } else {
+      out->status = 200;
+    }
+  }
+  if (out->hwnd && PostMessageW(out->hwnd, kByAzenWmStreamResponse, 0, reinterpret_cast<LPARAM>(out))) {
+    return;  // финализация придёт в ByAzenAudioWndProc
+  }
+  // Окно уже закрыто — освобождаем всё здесь же, без COM-вызовов WebResourceRequested
+  if (out->env) out->env->Release();
+  if (out->args) out->args->Release();
+  if (out->deferral) out->deferral->Release();
+  delete out;
+}
+
+// Хук главного окна: принимает завершённые загрузки (UI-поток)
+static LRESULT CALLBACK ByAzenAudioWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == kByAzenWmStreamResponse) {
+    finalize_stream_outcome(reinterpret_cast<StreamOutcome *>(lp));
+    return 0;
+  }
+  if (s_byazenOrigWndProc) return CallWindowProcW(s_byazenOrigWndProc, hwnd, msg, wp, lp);
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
 // base64url → исходная строка (для /stream/ ссылок). Принимает и стандартный алфавит.
 static std::string decode_base64url(const std::wstring &input) {
   std::string text = webview::detail::narrow_string(input);
@@ -564,27 +673,6 @@ public:
     return E_NOINTERFACE;
   }
 
-  static HRESULT Respond(ICoreWebView2Environment *env, ICoreWebView2WebResourceRequestedEventArgs *args,
-                         int statusCode, const wchar_t *reason, const std::string &contentType,
-                         const std::vector<unsigned char> &body, const std::string &contentRange) {
-    if (!env || !args) return E_POINTER;
-    IStream *stream = SHCreateMemStream(body.empty() ? nullptr : body.data(), static_cast<UINT>(body.size()));
-    if (!stream) return E_FAIL;
-    std::wstring headers = L"Content-Type: " + webview::detail::widen_string(contentType) +
-                           L"\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\n";
-    if (!contentRange.empty()) {
-      headers += L"Content-Range: " + webview::detail::widen_string(contentRange) + L"\r\n";
-    }
-    ICoreWebView2WebResourceResponse *response = nullptr;
-    HRESULT hr = env->CreateWebResourceResponse(stream, statusCode, reason, headers.c_str(), &response);
-    stream->Release();
-    if (SUCCEEDED(hr) && response) {
-      hr = args->put_Response(response);
-      response->Release();
-    }
-    return hr;
-  }
-
   HRESULT STDMETHODCALLTYPE Invoke(
       ICoreWebView2 * /*sender*/,
       ICoreWebView2WebResourceRequestedEventArgs *args) override {
@@ -601,7 +689,7 @@ public:
 
     if (target.rfind("https://", 0) != 0) {
       std::vector<unsigned char> empty;
-      Respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", empty, "");
+      stream_respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", empty, "");
       return S_OK;
     }
 
@@ -631,11 +719,36 @@ public:
 
     const std::string effectiveRange = clamp_range_header(rangeHeader, 1024 * 1024);
 
+    // Асинхронный путь: deferral + рабочий поток, окно никогда не «Не отвечает»
+    ICoreWebView2Deferral *deferral = nullptr;
+    if (SUCCEEDED(args->GetDeferral(&deferral)) && deferral) {
+      StreamOutcome *out = new (std::nothrow) StreamOutcome();
+      if (out) {
+        out->env = m_env; m_env->AddRef();
+        out->args = args; args->AddRef();
+        out->deferral = deferral;
+        out->hwnd = s_byazenHostHwnd;
+        out->target = target;
+        out->referer = referer;
+        out->rangeSpec = effectiveRange;
+        try {
+          std::thread(fetch_stream_background, out).detach();
+          return S_OK;
+        } catch (...) {
+          // Поток не стартовал — закрываем deferral и идём синхронно
+          out->env->Release(); out->args->Release(); deferral->Complete(); deferral->Release(); delete out;
+        }
+      } else {
+        deferral->Complete();
+        deferral->Release();
+      }
+    }
+
     AudioFetchResult res = winhttp_fetch_audio(target, referer, effectiveRange);
     std::vector<unsigned char> body(res.body.begin(), res.body.end());
     if (!res.ok) {
       // Не отдаём HTML/пустышки: 404 → <audio> onError → плеер переключает источник
-      Respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", std::vector<unsigned char>(), "");
+      stream_respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", std::vector<unsigned char>(), "");
       return S_OK;
     }
 
@@ -648,9 +761,9 @@ public:
           contentRange = "bytes " + std::to_string(rs) + "-" + std::to_string(re) + "/*";
         }
       }
-      Respond(m_env, args, 206, L"Partial Content", "audio/mpeg", body, contentRange);
+      stream_respond(m_env, args, 206, L"Partial Content", "audio/mpeg", body, contentRange);
     } else {
-      Respond(m_env, args, 200, L"OK", "audio/mpeg", body, "");
+      stream_respond(m_env, args, 200, L"OK", "audio/mpeg", body, "");
     }
     return S_OK;
     } catch (...) {
@@ -1046,6 +1159,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
       hwnd = static_cast<HWND>(wndRes.value());
       fullscreen.hwnd = hwnd;
       apply_monochrome_window_chrome(instance, hwnd);
+      // Перехватываем wndproc, чтобы завершённые аудио-загрузки приходили на UI-поток
+      s_byazenHostHwnd = hwnd;
+      s_byazenOrigWndProc = reinterpret_cast<WNDPROC>(
+          SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ByAzenAudioWndProc)));
     }
 
     app.init("window.__BYAZEN_DESKTOP__ = true;");
@@ -1158,8 +1275,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
             wv2) {
           ICoreWebView2Environment *env = nullptr;
           if (SUCCEEDED(wv2->get_Environment(&env)) && env) {
+            // Точный фильтр документа: wildcard byazen.app/* совпадал бы и с /stream/*
+            // (событие поднималось бы дважды — трек качался бы дважды)
             wv->AddWebResourceRequestedFilter(
-                L"https://byazen.app/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+                L"https://byazen.app/index.html", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
             wv->AddWebResourceRequestedFilter(
                 L"https://byazen.app/stream/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA);
             EventRegistrationToken wrToken = {};
