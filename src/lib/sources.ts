@@ -2,6 +2,8 @@ import type { OnlineSource, SourceKind, Track, YouTubeItem } from './types';
 import { makeCover } from './cover';
 import { isLikelyAudioUrl, nativeAudioDownload, hitmoBridgeUrl } from './downloads';
 import { searchSoundCloudFull } from './soundcloud';
+import { resolveYandexDirect } from './yandexStream';
+import { logDiag } from './diag';
 
 const DEEZER = 'https://api.deezer.com';
 const ITUNES = 'https://itunes.apple.com/search';
@@ -1616,6 +1618,17 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
     });
   }
 
+
+  // 0а) Яндекс Музыка — ПРЯМОЙ полный МР3 без логина (fetcher.music.yandex.net, инфраструктура РФ).
+  tasks.push(async () => {
+    const ym = await resolveYandexDirect(query, 2, track.duration || 0);
+    const match =
+      ym.find((x) => normKey(x.artist, x.title) === normKey(track.artist, track.title)) ||
+      ym.find((x) => x.title.toLowerCase().includes(track.title.toLowerCase().slice(0, Math.min(10, track.title.length))) && track.title.length >= 3) ||
+      ym[0];
+    if (!match?.src) throw new Error('No Yandex direct match');
+    return { url: match.src, duration: match.duration || track.duration, cover: match.cover, isPreview: false };
+  });
   // 0) Hitmo/Hitmox: крупнейший русский каталог полных MP3 (madk1d — «8 миля» и вся эстрада).
   // Разрешаем конечный CDN-URL (deliciousoranges/deliciouspeaches) через нативный WinHTTP — <audio> играет за ~0 мс!
   tasks.push(async () => {
@@ -1712,9 +1725,11 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
 
   try {
     const full = await raceFirstSuccess<ResolvedStreamResult>(tasks);
+    logDiag(`resolveFullStreamForTrack[${query.slice(0, 40)}] → ${full.url.startsWith('yt:') ? 'yt:' : (() => { try { return new URL(full.url).host; } catch { return full.url.slice(0, 60); } })()}`);
     streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: full.url });
     return full;
   } catch {
+    logDiag(`resolveFullStreamForTrack[${query.slice(0, 40)}] → ВСЕ источники отказали`);
     if (track.youtubeId) {
       const fallbackUrl = `yt:${track.youtubeId}`;
       return { url: fallbackUrl, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
@@ -1766,7 +1781,8 @@ export async function resolveAlternateStream(
     const m = list.find((t) => ok(t?.src));
     return m ? { url: m.src as string, duration: m.duration || track.duration, cover: m.cover } : null;
   };
-  const [sc, hm, sv, au, jm, yt] = await Promise.allSettled([
+  const [ya, sc, hm, sv, au, jm, yt] = await Promise.allSettled([
+    resolveYandexDirect(query, 2, track.duration || 0),
     searchSoundCloudFull(query),
     searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
       const out: Track[] = [];
@@ -1782,6 +1798,7 @@ export async function resolveAlternateStream(
     searchJamendoFull(title),
     track.youtubeId ? resolveYouTubeAudioStream(track.youtubeId, 2600) : Promise.resolve(null as string | null),
   ]);
+  const yaList = ya.status === 'fulfilled' ? ya.value : [];
   const scList = sc.status === 'fulfilled' ? sc.value : [];
   const hmList = hm.status === 'fulfilled' ? hm.value : [];
   const svList = sv.status === 'fulfilled' ? sv.value : [];
@@ -1789,6 +1806,7 @@ export async function resolveAlternateStream(
   const jmList = jm.status === 'fulfilled' ? jm.value : [];
   const ytDirect = yt.status === 'fulfilled' ? yt.value : null;
   return (
+    pick(yaList) ||
     pick(scList) ||
     pick(hmList) ||
     pick(svList) ||

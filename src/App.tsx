@@ -65,6 +65,8 @@ import {
   searchYouTube,
   searchYouTubeTracks,
 } from './lib/sources';
+import { logDiag, subscribeDiag, formatDiag } from './lib/diag';
+import type { DiagEntry } from './lib/diag';
 import {
   VK_KEYS,
   VK_LIMITATION_TEXT,
@@ -114,6 +116,9 @@ const ONLINE_TABS: Array<{
 export default function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
+  const [diagEntries, setDiagEntries] = useState<DiagEntry[]>([]);
+  const [showDiag, setShowDiag] = useState(false);
+  useEffect(() => subscribeDiag(setDiagEntries), []);
 
   const [view, setView] = useState<ViewId>('home');
   const [queue, setQueue] = useState<Track[]>(libraryTracks);
@@ -242,6 +247,11 @@ export default function App() {
 
   const playTrack = useCallback(
     (track: Track, list: Track[]) => {
+      logDiag(
+        `playTrack «${(track.artist || '') + ' — ' + track.title}» src=${
+          track.src ? (track.src.startsWith('yt:') ? 'yt:' : (track.src.startsWith('https:') ? (() => { try { return new URL(track.src).host; } catch { return 'direct'; } })() : 'local')) : 'нет'
+        }`,
+      );
       if (current?.id === track.id && queue === list && track.src) {
         setIsPlaying((p) => !p);
         return;
@@ -304,6 +314,7 @@ export default function App() {
       if (!track?.id) return;
       if (fallbackInFlightRef.current.has(track.id)) return;
       fallbackInFlightRef.current.add(track.id);
+      logDiag(`fallback[${track.id}] старт (завис сгорело: ${(failedSrc || '').slice(0, 60)})`);
       invalidateCachedStream(track);
       const burned = fallbackBurnedRef.current.get(track.id) ?? new Set<string>();
       const failed = (failedSrc || '').trim();
@@ -312,10 +323,12 @@ export default function App() {
       void resolveAlternateStream(track, [...burned])
         .then((alt) => {
           if (alt?.url) {
+            logDiag(`fallback[${track.id}] → альтернатива: ${(() => { try { return new URL(alt.url).host; } catch { return alt.url.slice(0, 60); } })()}`);
             burned.add(alt.url);
             patchTrackStream(track.id, alt.url, alt.duration, track.youtubeId, false, alt.cover);
             setIsPlaying(true);
           } else {
+            logDiag(`fallback[${track.id}] → ИСЧЕРПАНЫ ВСЕ источники`);
             setIsPlaying(false);
             flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
           }
@@ -512,6 +525,7 @@ export default function App() {
         const stalled = current;
         const timer = window.setTimeout(() => {
           try {
+            logDiag(`watchdog(yt)[${stalled.id}] позиция ${ytAudioEngine.getCurrentTime().toFixed(2)}с — переключаюсь`);
             if (ytAudioEngine.getCurrentTime() < 0.5) {
               ytAudioEngine.stop();
               runCrossSourceFallback(stalled, stalled.src);
@@ -556,6 +570,7 @@ export default function App() {
       const stalled = current;
       const timer = window.setTimeout(() => {
         try {
+          logDiag(`watchdog(audio)[${stalled.id}] readyState=${audio.readyState} t=${audio.currentTime.toFixed(2)}с`);
           if (audio.readyState < 2 && audio.currentTime < 0.1) {
             runCrossSourceFallback(stalled, resolvedSrc);
           }
@@ -601,6 +616,12 @@ export default function App() {
       if (event.code === 'F11') {
         event.preventDefault();
         void toggleAppFullscreen();
+        return;
+      }
+      if (event.ctrlKey && event.shiftKey && (event.code === 'KeyD' || event.key === 'D' || event.key === 'd' || event.key === 'В' || event.key === 'в')) {
+        event.preventDefault();
+        event.stopPropagation();
+        setShowDiag((v) => !v);
         return;
       }
       const target = event.target as HTMLElement | null;
@@ -1038,7 +1059,9 @@ export default function App() {
           if (current?.src?.startsWith('yt:')) return;
           next(true);
         }}
-        onError={() => {
+        onError={(event) => {
+          const mediaErr = event.currentTarget.error;
+          logDiag(`<audio> onError[${current?.id || '—'}] code=${mediaErr?.code ?? '?'} src=${(current?.src || '').slice(0, 80)}`);
           if (!current?.src || current.src.startsWith('yt:')) return;
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
             // Единый путь восстановления: SoundCloud → Hitmo → Saavn → Audius → Jamendo → YouTube.
@@ -1049,6 +1072,35 @@ export default function App() {
           flash('Поток недоступен.');
         }}
       />
+
+      {showDiag && (
+        <div className="fixed bottom-24 left-3 z-[80] max-h-[46vh] w-[440px] overflow-hidden rounded-xl border border-emerald-400/30 bg-black/95 font-mono text-[10px] leading-relaxed text-emerald-300 shadow-2xl">
+          <div className="flex items-center justify-between border-b border-emerald-400/20 px-3 py-1.5">
+            <span>BYAZEN · ДИАГНОСТИКА СЕТИ (Ctrl+Shift+D)</span>
+            <button
+              type="button"
+              className="rounded border border-emerald-400/40 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-400/10"
+              onClick={() => {
+                void navigator.clipboard?.writeText(formatDiag(diagEntries)).catch(() => {});
+              }}
+            >
+              КОПИРОВАТЬ
+            </button>
+          </div>
+          <div className="max-h-[38vh] overflow-y-auto px-3 py-2">
+            {diagEntries.length === 0 ? (
+              <div className="text-emerald-500/60">Пока пусто — нажмите Play на треке.</div>
+            ) : (
+              diagEntries.map((e, i) => (
+                <div key={i} className="whitespace-pre-wrap border-b border-emerald-400/10 py-0.5 last:border-0">
+                  <span className="text-emerald-500/70">{new Date(e.ts).toLocaleTimeString('ru-RU')} </span>
+                  {e.msg}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Десктопный сайдбар */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[248px] flex-col border-r border-white/10 bg-[#070707] px-5 pb-[110px] pt-7 lg:flex">

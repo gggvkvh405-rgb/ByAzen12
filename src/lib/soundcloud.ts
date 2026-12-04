@@ -9,6 +9,7 @@
 
 import type { Track } from './types';
 import { makeCover } from './cover';
+import { logDiag } from './diag';
 
 const SC_WEB = 'https://soundcloud.com';
 const SC_API = 'https://api-v2.soundcloud.com';
@@ -48,6 +49,7 @@ export async function resolveScClientId(): Promise<string | null> {
       cachedClientId = stored;
       return stored;
     }
+    logDiag('SC: client_id в кэше нет — скрейпим веб-плеер…');
   } catch {
     /* localStorage недоступен — не страшно */
   }
@@ -76,14 +78,17 @@ export async function resolveScClientId(): Promise<string | null> {
           } catch {
             /* ignore */
           }
+          logDiag('SC: client_id найден в чанке ' + src.slice(0, 100));
           return match[1];
         }
       } catch {
         /* следующий чанк */
       }
     }
+    logDiag('SC: client_id НЕ найден в HTML/чанках');
     return null;
-  } catch {
+  } catch (err) {
+    logDiag('SC: скрейп client_id упал — ' + (err instanceof Error ? err.message : String(err)));
     return null;
   }
 }
@@ -142,6 +147,7 @@ export async function searchSoundCloudFull(query: string): Promise<Track[]> {
     return [];
   }
   const items = Array.isArray(data?.collection) ? data.collection : [];
+  logDiag(`SC: поиск «${q.slice(0, 40)}» → ${items.length} кандидатов`);
   const top = items.slice(0, 8);
   const resolved = await Promise.allSettled(
     top.map((t) => resolveProgressiveStreamUrl(t, clientId).then((url) => ({ t, url }))),
@@ -169,5 +175,6 @@ export async function searchSoundCloudFull(query: string): Promise<Track[]> {
       externalUrl: t.permalink_url,
     });
   }
+  logDiag(`SC: «${q.slice(0, 40)}» → ${out.length} полных MP3 готово`);
   return out;
 }

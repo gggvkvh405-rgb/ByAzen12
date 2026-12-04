@@ -10,6 +10,7 @@ import { viteSingleFile } from 'vite-plugin-singlefile';
  */
 const HITMO_HOST = /^([a-z0-9-]+\.)*(hitmo(x|z)?\.(com|net|org|me)|deliciousoranges\.com|deliciouspeaches\.com)$/i;
 const SC_HOST = /^([a-z0-9-]+\.)*(soundcloud\.com|sndcdn\.com)$/i;
+const YA_HOST = /^([a-z0-9-]+\.)*yandex\.(ru|net|com)$/i;
 
 function makeAudioProxy(route: string, hostRe: RegExp, refererBase?: string): Plugin {
   const handler = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => {
@@ -82,6 +83,10 @@ function soundcloudProxy(): Plugin {
   return makeAudioProxy('/__sc__', SC_HOST, 'https://soundcloud.com');
 }
 
+function yandexProxy(): Plugin {
+  return makeAudioProxy('/__ya__', YA_HOST, 'https://music.yandex.ru');
+}
+
 export default defineConfig({
   base: './',
   server: {
@@ -92,7 +97,7 @@ export default defineConfig({
     host: '0.0.0.0',
     allowedHosts: true,
   },
-  plugins: [react(), viteSingleFile(), hitmoAudioProxy(), soundcloudProxy()],
+  plugins: [react(), viteSingleFile(), hitmoAudioProxy(), soundcloudProxy(), yandexProxy()],
   build: {
     target: 'es2020',
     cssCodeSplit: false,
