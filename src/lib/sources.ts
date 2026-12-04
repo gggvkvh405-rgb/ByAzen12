@@ -757,6 +757,346 @@ export async function searchArchiveFull(
   }
 }
 
+/* --------------------- Hitmo / Hitmox (полные MP3, русский каталог!) --------------------- */
+
+/**
+ * Hitmo — крупнейший открытый каталог полных MP3 в РФ (ранжирование #1-2 в RU).
+ * JSON API отдаёт готовые прямые ссылки на MP3 (CORS открыт), зеркала рендерят
+ * разметку li.tracks__item с data-musmeta и /get/music/.../*.mp3.
+ */
+const HITMO_API = 'https://bakha.me/hitmoz';
+const HITMO_MIRRORS = [
+  'https://ru.hitmox.com',
+  'https://ru.hitmox.net',
+  'https://eu.hitmoz.com',
+  'https://ru.hitmox.org',
+  'https://hitmo.me',
+  'https://hitmox.net',
+];
+
+interface HitmoSong {
+  id?: string | number;
+  title?: string;
+  artist?: string;
+  duration?: string;
+  seconds?: number | string;
+  cover?: string;
+  img?: string;
+  url?: string;
+  download?: string;
+  stream?: string;
+  link?: string;
+}
+
+interface HitmoSearchResponse {
+  success?: boolean;
+  count?: number;
+  source?: string;
+  songs?: HitmoSong[];
+}
+
+function parseClock(value?: string): number {
+  if (!value) return 0;
+  const parts = value.trim().split(':').map((n) => Number(n) || 0);
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+
+function absoluteHitmoUrl(url: string | undefined, mirror = HITMO_MIRRORS[0]): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url, mirror).toString().replace(/^http:\/\//i, 'https://');
+  } catch {
+    return null;
+  }
+}
+
+function hitmoMirrorFromResponse(data: HitmoSearchResponse): string {
+  try {
+    if (data.source) {
+      const u = new URL(data.source);
+      return `${u.protocol}//${u.host}`;
+    }
+  } catch {
+    /* игнорируем — используем дефолтное зеркало */
+  }
+  return HITMO_MIRRORS[0];
+}
+
+/** Надёжная кириллица→латиница для редких случаев, когда запись не найдена по исходному запросу. */
+export function transliterateRuToEn(input: string): string {
+  const map: Record<string, string> = {
+    а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'zh', з: 'z',
+    и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r',
+    с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch',
+    ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya',
+  };
+  return input
+    .split('')
+    .map((ch) => map[ch.toLowerCase()] ?? (ch === ch.toUpperCase() && map[ch.toLowerCase()] !== undefined
+      ? (map[ch.toLowerCase()] as string).toUpperCase()
+      : ch))
+    .join('');
+}
+
+export function isHitmoStreamUrl(url?: string | null): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return /hitmo/i.test(u.host) && /\/get\/(music|cuts)\//i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function mapHitmoSongs(
+  songs: HitmoSong[],
+  mirror: string,
+  overrideSource: SourceKind,
+  badge: string,
+): Track[] {
+  const out: Track[] = [];
+  for (const song of songs) {
+    const direct = absoluteHitmoUrl(song.download, mirror) || absoluteHitmoUrl(song.stream, mirror);
+    if (!direct) continue;
+    const title = (song.title || '').toString().trim();
+    if (!title) continue;
+    const artist = (song.artist || '').toString().trim() || 'Hitmo';
+    const seconds = asNumber(song.seconds) || parseClock(song.duration);
+    if (seconds > 0 && seconds <= 35) continue;
+    const cover = absoluteHitmoUrl(song.cover, mirror) || makeCover(`hm-${song.id}-${title}`, title, artist);
+    out.push({
+      id: `${overrideSource}-hm-${song.id ?? out.length}-${Math.abs(normKey(artist, title).length)}`,
+      title,
+      artist,
+      cover,
+      src: direct,
+      duration: Math.round(seconds),
+      genre: badge,
+      source: overrideSource,
+      preview: false,
+      streamQuery: `${artist} - ${title}`,
+      externalUrl: absoluteHitmoUrl(song.link, mirror) || undefined,
+    });
+  }
+  return out;
+}
+
+function parseHitmoMirrorHtml(
+  html: string,
+  mirror: string,
+  overrideSource: SourceKind,
+  badge: string,
+): Track[] {
+  const out: Track[] = [];
+  if (!html) return out;
+  for (const chunk of html.split('<li')) {
+    const m = chunk.match(/data-musmeta='([^']+)'/);
+    if (!m) continue;
+    let meta: HitmoSong;
+    try {
+      meta = JSON.parse(
+        m[1]
+          .replace(/&quot;/g, '"')
+          .replace(/&amp;/g, '&')
+          .replace(/&#0?39;|&apos;/g, "'")
+          .replace(/&nbsp;/g, ' '),
+      );
+    } catch {
+      continue;
+    }
+    const direct = absoluteHitmoUrl(meta.url, mirror);
+    if (!direct) continue;
+    const title = (meta.title || '').toString().trim();
+    if (!title) continue;
+    const artist = (meta.artist || '').toString().trim() || 'Hitmo';
+    const durM = chunk.match(/track__fulltime[^>]*>\s*([\d:]+)\s*</) || chunk.match(/(\d{1,2}:\d{2})/);
+    const seconds = parseClock(durM?.[1]);
+    if (seconds > 0 && seconds <= 35) continue;
+    const songId = chunk.match(/\/song\/(\d+)/)?.[1] || String(out.length);
+    const cover = absoluteHitmoUrl(meta.cover || meta.img, mirror) || makeCover(`hm-${songId}`, title, artist);
+    out.push({
+      id: `${overrideSource}-hm-${songId}`,
+      title,
+      artist,
+      cover,
+      src: direct,
+      duration: Math.round(seconds),
+      genre: badge,
+      source: overrideSource,
+      preview: false,
+      streamQuery: `${artist} - ${title}`,
+      externalUrl: `${mirror}/song/${songId}`,
+    });
+    if (out.length >= 25) break;
+  }
+  return out;
+}
+
+async function searchHitmoViaMirrors(
+  query: string,
+  signal: AbortSignal | undefined,
+  overrideSource: SourceKind,
+  badge: string,
+): Promise<Track[]> {
+  for (const mirror of HITMO_MIRRORS) {
+    try {
+      const html = await fetchText(`${mirror}/search?q=${encodeURIComponent(query)}`, 3400, signal);
+      const list = parseHitmoMirrorHtml(html, mirror, overrideSource, badge);
+      if (list.length) return list;
+    } catch {
+      /* зеркало недоступно — пробуем следующее */
+    }
+  }
+  return [];
+}
+
+export async function searchHitmoFull(
+  query: string,
+  signal?: AbortSignal,
+  overrideSource: SourceKind = 'spotify',
+  badge = 'Hitmo · Полный MP3',
+): Promise<Track[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const cacheKey = `hitmo:${overrideSource}:${badge}:${q.toLowerCase()}`;
+  const cached = getCachedTracks(cacheKey);
+  if (cached) return cached;
+
+  let list: Track[] = [];
+  // 1) Публичный JSON API (быстро, CORS открыт, лимит до 400 результатов)
+  try {
+    const data = await fetchJson<HitmoSearchResponse>(
+      `${HITMO_API}/search?q=${encodeURIComponent(q)}&limit=35`,
+      4200,
+      signal,
+    );
+    const mirror = hitmoMirrorFromResponse(data);
+    list = mapHitmoSongs(Array.isArray(data.songs) ? data.songs : [], mirror, overrideSource, badge);
+  } catch {
+    list = [];
+  }
+
+  // 2) Кириллица не нашла — пробуем транслитерацию латиницей
+  if (list.length < 3 && /[а-яё]/i.test(q)) {
+    const translit = transliterateRuToEn(q).trim();
+    if (translit && translit !== q && /[a-z0-9]/i.test(translit)) {
+      try {
+        const data = await fetchJson<HitmoSearchResponse>(
+          `${HITMO_API}/search?q=${encodeURIComponent(translit)}&limit=35`,
+          4200,
+          signal,
+        );
+        const mirror = hitmoMirrorFromResponse(data);
+        const extra = mapHitmoSongs(Array.isArray(data.songs) ? data.songs : [], mirror, overrideSource, badge);
+        if (extra.length) {
+          const seen = new Set(list.map((t) => normKey(t.artist, t.title)));
+          for (const t of extra) {
+            const key = normKey(t.artist, t.title);
+            if (!seen.has(key)) {
+              seen.add(key);
+              list.push(t);
+            }
+          }
+        }
+      } catch {
+        /* API недоступен — ниже попробуем прямые зеркала */
+      }
+    }
+  }
+
+  // 3) API не ответил вообще — прямые зеркала HTML через нативный WinHTTP (CORS не нужен)
+  if (!list.length) {
+    list = await searchHitmoViaMirrors(q, signal, overrideSource, badge);
+  }
+
+  if (list.length) setCachedTracks(cacheKey, list);
+  return list;
+}
+
+/**
+ * Разрешает конечный публичный CDN-URL (deliciousoranges / deliciouspeaches) для промежуточных
+ * ссылок /get/music/... /get/cuts/... Hitmo: те отдают страницу песни без Referer-заголовка зеркала.
+ * В нативном ByAzen.exe это делает WinHTTP (Range: bytes=0-0 + Referer) без скачивания тела.
+ * В браузере пробуем прямой URL (<audio> сам пришлёт корректный Referer/Origin по правилам медиа).
+ */
+const hitmoResolveCache = new Map<string, { ts: number; url: string }>();
+const HITMO_RESOLVE_TTL_MS = 45 * 60 * 1000;
+
+export async function resolveHitmoStreamUrl(rawUrl: string): Promise<string | null> {
+  const url = (rawUrl || '').trim();
+  if (!url) return null;
+  if (!isHitmoStreamUrl(url)) return url;
+
+  const cached = hitmoResolveCache.get(url);
+  if (cached && Date.now() - cached.ts < HITMO_RESOLVE_TTL_MS) return cached.url;
+
+  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+    let referer = 'https://ru.hitmox.com/';
+    try {
+      referer = `${new URL(url).origin}/`;
+    } catch {
+      /* дефолтное зеркало */
+    }
+    try {
+      const raw = await window.byazenNativeHttp('GET', url, '', '', referer, 'resolve');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { finalUrl?: string; status?: number; contentType?: string };
+        if (parsed && typeof parsed.finalUrl === 'string' && /^https:\/\//i.test(parsed.finalUrl)) {
+          hitmoResolveCache.set(url, { ts: Date.now(), url: parsed.finalUrl });
+          return parsed.finalUrl;
+        }
+      }
+    } catch {
+      /* ниже фолбэк на прямой URL */
+    }
+    return null;
+  }
+
+  // Браузер/превью: отдаём промежуточный URL — <audio> загрузит его напрямую
+  hitmoResolveCache.set(url, { ts: Date.now(), url });
+  return url;
+}
+
+/** Выбор лучшего трека Hitmo под целевой «Артист — Название» (максимум 5 кандидатов проверяется мэтчем). */
+function pickHitmoTrack(list: Track[], track: Track): Track | null {
+  if (!list.length) return null;
+  const anchorKey = normKey(track.artist, track.title);
+  const exact = list.find((t) => normKey(t.artist, t.title) === anchorKey);
+  if (exact) return exact;
+
+  const titleKey = normKey('', track.title);
+  const byTitle = list.find(
+    (t) =>
+      normKey('', t.title).includes(titleKey) ||
+      (t.title.toLowerCase().includes(track.title.toLowerCase().slice(0, Math.min(10, track.title.length))) &&
+        track.title.length >= 3),
+  );
+  if (byTitle) return byTitle;
+
+  const anchorTitle = normKey('', track.title);
+  const artistKey = normKey(track.artist, '');
+  const scored = list
+    .map((t) => {
+      const a = normKey(t.artist, '');
+      const ti = normKey('', t.title);
+      let score = 0;
+      if (a && artistKey && (a.includes(artistKey) || artistKey.includes(a))) score += 2;
+      if (ti && anchorTitle && (ti.includes(anchorTitle) || anchorTitle.includes(ti))) score += 2;
+      const dur = asNumber(t.duration);
+      if (track.duration > 40 && dur > 40) {
+        const delta = Math.abs(dur - track.duration);
+        if (delta <= Math.max(8, track.duration * 0.06)) score += 2;
+        else if (delta <= 20) score += 1;
+      }
+      return { t, score };
+    })
+    .filter((x) => x.score >= 3)
+    .sort((x, y) => y.score - x.score);
+  return scored[0]?.t || null;
+}
+
 /* --------------------- YouTube Music / Piped / Invidious --------------------- */
 
 interface PipedItem {
@@ -940,15 +1280,20 @@ export async function searchYouTubeTracks(
   let saavnTracks: Track[] = [];
   let ytTracks: Track[] = [];
   let ruTracks: Track[] = [];
+  let hitmoTracks: Track[] = [];
 
   const emit = () => {
     if (signal?.aborted) return [];
-    const merged = deduplicateTracks([saavnTracks, ytTracks, ruTracks]);
+    const merged = deduplicateTracks([hitmoTracks, saavnTracks, ytTracks, ruTracks]);
     if (merged.length) onPartial?.(merged);
     return merged;
   };
 
   await Promise.allSettled([
+    searchHitmoFull(q, signal, 'youtube', 'YouTube · Полный MP3').then((res) => {
+      hitmoTracks = res;
+      emit();
+    }),
     searchSaavnFull(q, signal, 'youtube').then((res) => {
       saavnTracks = res.map((t) => ({ ...t, genre: 'YouTube · Полный 320k' }));
       emit();
@@ -1090,6 +1435,8 @@ export type ResolvedStreamResult = {
   youtubeId?: string;
   duration?: number;
   isPreview?: boolean;
+  /** Обложка из каталога, если источник знает её (Hitmo / iTunes не нужен — она уже в треке) */
+  cover?: string;
 };
 
 export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedStreamResult | null> {
@@ -1133,6 +1480,22 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
       return { url: direct, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
     });
   }
+
+  // 0) Hitmo/Hitmox: крупнейший русский каталог полных MP3 (madk1d — «8 миля» и вся эстрада).
+  // Разрешаем конечный CDN-URL (deliciousoranges/deliciouspeaches) через нативный WinHTTP — <audio> играет за ~0 мс!
+  tasks.push(async () => {
+    const hm = await searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3');
+    const match = pickHitmoTrack(hm, track);
+    if (!match?.src) throw new Error('No Hitmo match');
+    const direct = await resolveHitmoStreamUrl(match.src);
+    if (!direct) throw new Error('Hitmo stream unresolved (native bridge unavailable or CDN refused)');
+    return {
+      url: direct,
+      duration: match.duration || track.duration,
+      cover: match.cover,
+      isPreview: false,
+    };
+  });
 
   // 1) Мгновенные прямые 320kbps потоки JioSaavn (работают напрямую без YouTube!)
   tasks.push(async () => {
@@ -1224,9 +1587,19 @@ export async function resolveInstantStream(
   track: Track,
   onFullUpgrade?: (full: ResolvedStreamResult) => void,
 ): Promise<ResolvedStreamResult | null> {
-  // Если у трека уже есть ПРЯМОЙ полный поток (Saavn 320k / Audius / Archive / Piped) — отдаём за 0 мс!
+  // Если у трека уже есть ПРЯМОЙ полный поток (Saavn 320k / Audius / Archive / Piped / Hitmo CDN) — отдаём за 0 мс!
   if (track.src && !track.preview && !track.src.startsWith('yt:')) {
-    return { url: track.src, duration: track.duration, youtubeId: track.youtubeId, isPreview: false };
+    // Промежуточные ссылки Hitmo /get/... без Referer отдают HTML страницы песни!
+    // В нативном ByAzen.exe разрешаем конечный CDN-адрес; в браузере пробуем прямой URL.
+    if (isHitmoStreamUrl(track.src)) {
+      const direct = await resolveHitmoStreamUrl(track.src);
+      if (direct) {
+        return { url: direct, duration: track.duration, youtubeId: track.youtubeId, isPreview: false, cover: track.cover };
+      }
+      // Не разрешился — пойдём через полный резолвер (там гонка альтернатив)
+    } else {
+      return { url: track.src, duration: track.duration, youtubeId: track.youtubeId, isPreview: false };
+    }
   }
 
   // Иначе запускаем быструю параллельную гонку ПРЯМЫХ полных аудиопотоков (работает даже там, где YouTube заблокирован!)
@@ -1244,12 +1617,19 @@ export async function resolveInstantStream(
  */
 export function prefetchTrackStream(track: Track): void {
   if (!track) return;
-  if (track.src && !track.preview && !track.src.startsWith('yt:')) return;
+  if (track.src) {
+    if (isHitmoStreamUrl(track.src)) void resolveHitmoStreamUrl(track.src).catch(() => {});
+    return;
+  }
   void resolveFullStreamForTrack(track).catch(() => {});
 }
 
 export function warmTopTracks(tracks: Track[], count = 8): void {
   for (const t of tracks.slice(0, count)) {
+    if (t.src && isHitmoStreamUrl(t.src)) {
+      void resolveHitmoStreamUrl(t.src).catch(() => {});
+      continue;
+    }
     if (!t.src || t.preview || t.src.startsWith('yt:')) {
       void resolveFullStreamForTrack(t).catch(() => {});
     }
@@ -1353,12 +1733,13 @@ export async function searchYandexMusic(
   let dzList: Track[] = [];
   let ytList: YouTubeItem[] = [];
   let yaList: Track[] = [];
+  let hitmoList: Track[] = [];
 
   const emit = () => {
     if (signal?.aborted) return;
     if (yaList.length) {
       const svMap = new Map<string, Track>();
-      for (const s of saavnList) svMap.set(normKey(s.artist, s.title), s);
+      for (const s of [...hitmoList, ...saavnList]) svMap.set(normKey(s.artist, s.title), s);
       const mapped = yaList.map((track, idx) => {
         const svMatch = svMap.get(normKey(track.artist, track.title));
         const ytMatch = ytList[idx];
@@ -1370,8 +1751,12 @@ export async function searchYandexMusic(
           duration: track.duration || svMatch?.duration || ytMatch?.duration || 0,
         };
       });
-      onPartial?.(mapped);
-      return mapped;
+      // Hitmo даёт готовый полный MP3! Прикрепляем ещё и те, которых не было в Яндекс-каталоге
+      const yaKeys = new Set(yaList.map((t) => normKey(t.artist, t.title)));
+      const extra = hitmoList.filter((t) => !yaKeys.has(normKey(t.artist, t.title))).slice(0, 8);
+      const full = deduplicateTracks([mapped, extra]);
+      onPartial?.(full);
+      return full;
     }
     const fromYt = ytList.map((item) =>
       mapYouTubeToTrack(item, 'yandex', 'Яндекс · Полный поток'),
@@ -1389,12 +1774,16 @@ export async function searchYandexMusic(
       source: 'yandex' as const,
       genre: 'Яндекс · Полный поток',
     }));
-    const merged = deduplicateTracks([saavnList, fromYt, fromRu, fromDz]);
+    const merged = deduplicateTracks([hitmoList, saavnList, fromYt, fromRu, fromDz]);
     if (merged.length) onPartial?.(merged);
     return merged;
   };
 
   await Promise.allSettled([
+    searchHitmoFull(q, signal, 'yandex', 'Яндекс · Полный MP3').then((res) => {
+      hitmoList = res;
+      emit();
+    }),
     searchSaavnFull(q, signal, 'yandex').then((res) => {
       saavnList = res;
       emit();
@@ -1576,15 +1965,20 @@ export async function searchSpotifyPlayable(
   let dzList: Track[] = [];
   let itList: Track[] = [];
   let ytMapped: Track[] = [];
+  let hitmoList: Track[] = [];
 
   const emit = () => {
     if (signal?.aborted) return [];
-    const merged = deduplicateTracks([saavnList, ytMapped, dzList, itList]);
+    const merged = deduplicateTracks([hitmoList, saavnList, ytMapped, dzList, itList]);
     if (merged.length) onPartial?.(merged);
     return merged;
   };
 
   await Promise.allSettled([
+    searchHitmoFull(effectiveQuery, signal, 'spotify', 'Dotify · Полный MP3').then((res) => {
+      hitmoList = res;
+      emit();
+    }),
     searchSaavnFull(effectiveQuery, signal, 'spotify').then((res) => {
       saavnList = res;
       emit();
@@ -1640,15 +2034,20 @@ export async function searchVkCatalogPlayable(
   let fromAudius: Track[] = [];
   let fromYt: Track[] = [];
   let fromRu: Track[] = [];
+  let fromHitmo: Track[] = [];
 
   const emit = () => {
     if (signal?.aborted) return [];
-    const merged = deduplicateTracks([fromSaavn, fromYt, fromAudius, fromRu]);
+    const merged = deduplicateTracks([fromHitmo, fromSaavn, fromYt, fromAudius, fromRu]);
     if (merged.length) onPartial?.(merged);
     return merged;
   };
 
   await Promise.allSettled([
+    searchHitmoFull(q, signal, 'vk', 'VK · Полный MP3').then((res) => {
+      fromHitmo = res;
+      emit();
+    }),
     searchSaavnFull(q, signal, 'vk').then((res) => {
       fromSaavn = res;
       emit();
@@ -1701,13 +2100,20 @@ export async function searchAllFast(
     let audChart: Track[] = [];
     let jmChart: Track[] = [];
     let dzChart: Track[] = [];
+    let hmChart: Track[] = [];
     const emitChart = () => {
       if (signal?.aborted) return [];
-      const merged = deduplicateTracks([svChart, audChart, jmChart, dzChart]);
+      const merged = deduplicateTracks([hmChart, svChart, audChart, jmChart, dzChart]);
       if (merged.length) onPartial(merged);
       return merged;
     };
     await Promise.allSettled([
+      (async () => {
+        const data = await fetchJson<HitmoSearchResponse>(`${HITMO_API}/top?limit=40`, 4200, signal);
+        const mirror = hitmoMirrorFromResponse(data);
+        hmChart = mapHitmoSongs(Array.isArray(data.songs) ? data.songs : [], mirror, 'spotify', 'Турбо · Хиты MP3');
+        emitChart();
+      })(),
       searchSaavnFull('top global hits', signal, 'spotify').then((res) => {
         svChart = res;
         emitChart();
@@ -1744,7 +2150,7 @@ export async function searchAllFast(
     return sp;
   }
 
-  const buckets: Track[][] = [[], [], [], [], [], []];
+  const buckets: Track[][] = [[], [], [], [], [], [], []];
   const pushUpdate = () => {
     if (signal?.aborted) return;
     const merged = deduplicateTracks(buckets);
@@ -1752,6 +2158,10 @@ export async function searchAllFast(
   };
 
   await Promise.allSettled([
+    searchHitmoFull(q, signal, 'spotify', 'Турбо · Полный MP3').then((res) => {
+      buckets[6] = res;
+      pushUpdate();
+    }),
     searchSaavnFull(q, signal, 'spotify').then((res) => {
       buckets[0] = res;
       pushUpdate();
@@ -1771,6 +2181,26 @@ export async function searchAllFast(
     searchITunes(q, signal, 'RU', false).then((res) => {
       buckets[4] = res;
       pushUpdate();
+      // Если русские артисты записаны на латинице (madk1d, oxxxymiron), кириллический запрос
+      // в Hitmo почти ничего не найдёт — добираем по КАНОНИЧЕСКОМУ имени из RU-каталога!
+      const anchor = res.find((t) => t.artist && t.title && /[a-z0-9]/i.test(t.artist)) || res[0];
+      if (anchor) {
+        const derived = `${anchor.artist} ${anchor.title}`.trim();
+        if (derived && derived.toLowerCase() !== q.toLowerCase()) {
+          void searchHitmoFull(derived, signal, 'spotify', 'Турбо · Полный MP3')
+            .then((hm) => {
+              if (hm.length) {
+                const seen = new Set((buckets[6] || []).map((t) => normKey(t.artist, t.title)));
+                const extra = hm.filter((t) => !seen.has(normKey(t.artist, t.title)));
+                if (extra.length) {
+                  buckets[6] = [...(buckets[6] || []), ...extra];
+                  pushUpdate();
+                }
+              }
+            })
+            .catch(() => undefined);
+        }
+      }
     }),
     searchDeezer(q, signal, false).then((res) => {
       buckets[5] = res;

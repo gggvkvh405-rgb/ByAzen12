@@ -402,6 +402,9 @@ static std::string escape_json_string(const std::string &in) {
 #ifndef WINHTTP_OPTION_DECOMPRESSION
 #define WINHTTP_OPTION_DECOMPRESSION 118
 #endif
+#ifndef WINHTTP_OPTION_URL
+#define WINHTTP_OPTION_URL 34
+#endif
 #ifndef WINHTTP_DECOMPRESSION_FLAG_GZIP
 #define WINHTTP_DECOMPRESSION_FLAG_GZIP 0x00000001
 #define WINHTTP_DECOMPRESSION_FLAG_DEFLATE 0x00000002
@@ -430,11 +433,17 @@ static HINTERNET get_shared_winhttp_session() {
 }
 
 // Native WinHTTP client (bypasses browser CORS completely for full-length stream APIs!)
+// refererStr: необязательный Referer (например, для промежуточных ссылок Hitmo /get/...)
+// resolveOnly: выполнить только «лёгкий» запрос Range: bytes=0-0 и вернуть JSON
+//              {"finalUrl":"https://...cdn/...mp3","status":206,"contentType":"audio/mpeg"}
+//              — тело не скачивается, конечный URL берётся из WINHTTP_OPTION_URL.
 static std::string winhttp_request(
     const std::string &methodStr,
     const std::string &urlStr,
     const std::string &bodyStr,
-    const std::string &contentTypeStr) {
+    const std::string &contentTypeStr,
+    const std::string &refererStr = std::string(),
+    bool resolveOnly = false) {
   std::wstring wurl = webview::detail::widen_string(urlStr);
   URL_COMPONENTS uc = {};
   uc.dwStructSize = sizeof(uc);
@@ -481,6 +490,12 @@ static std::string winhttp_request(
   if (!contentTypeStr.empty()) {
     headers += L"Content-Type: " + webview::detail::widen_string(contentTypeStr) + L"\r\n";
   }
+  if (!refererStr.empty()) {
+    headers += L"Referer: " + webview::detail::widen_string(refererStr) + L"\r\n";
+  }
+  if (resolveOnly) {
+    headers += L"Range: bytes=0-0\r\n";
+  }
 
   BOOL sent = WinHttpSendRequest(
       req, headers.c_str(), static_cast<DWORD>(-1L),
@@ -495,7 +510,33 @@ static std::string winhttp_request(
     WinHttpQueryHeaders(
         req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
-    if (statusCode >= 200 && statusCode < 400) {
+
+    if (resolveOnly) {
+      // Конечный URL после всех редиректов (CDN deliciousoranges / deliciouspeaches и т.д.)
+      wchar_t finalUrlBuf[4096] = {};
+      DWORD finalUrlSize = sizeof(finalUrlBuf);
+      std::wstring wfinal;
+      if (WinHttpQueryOption(req, WINHTTP_OPTION_URL, finalUrlBuf, &finalUrlSize)) {
+        finalUrlBuf[(sizeof(finalUrlBuf) / sizeof(wchar_t)) - 1] = L'\0';
+        size_t n = wcslen(finalUrlBuf);
+        wfinal.assign(finalUrlBuf, n);
+      }
+      wchar_t ctBuf[256] = {};
+      DWORD ctSize = sizeof(ctBuf);
+      std::wstring wcontentType;
+      if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
+                              ctBuf, &ctSize, WINHTTP_NO_HEADER_INDEX)) {
+        ctBuf[(sizeof(ctBuf) / sizeof(wchar_t)) - 1] = L'\0';
+        size_t n = wcslen(ctBuf);
+        wcontentType.assign(ctBuf, n);
+      }
+      std::string finalUrl = webview::detail::narrow_string(wfinal);
+      std::string contentType = webview::detail::narrow_string(wcontentType);
+      std::string info = std::string("{\"finalUrl\":") + escape_json_string(finalUrl) +
+                         ",\"status\":" + std::to_string(statusCode) +
+                         ",\"contentType\":" + escape_json_string(contentType) + "}";
+      response = info;
+    } else if (statusCode >= 200 && statusCode < 400) {
       DWORD avail = 0;
       while (WinHttpQueryDataAvailable(req, &avail) && avail > 0 && response.size() < 2 * 1024 * 1024) {
         size_t cur = response.size();
@@ -547,7 +588,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
             std::string url = webview::detail::json_parse(req, "", 1);
             std::string body = webview::detail::json_parse(req, "", 2);
             std::string ctype = webview::detail::json_parse(req, "", 3);
-            std::string out = winhttp_request(method, url, body, ctype);
+            std::string referer = webview::detail::json_parse(req, "", 4);
+            std::string resolveMode = webview::detail::json_parse(req, "", 5);
+            std::string out = winhttp_request(method, url, body, ctype, referer, resolveMode == "resolve");
             app.resolve(id, 0, escape_json_string(out));
           }).detach();
         },

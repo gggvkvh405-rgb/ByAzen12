@@ -21,6 +21,8 @@ declare global {
       url: string,
       body: string,
       contentType: string,
+      referer?: string,
+      resolveMode?: string,
     ) => Promise<string>;
   }
 }

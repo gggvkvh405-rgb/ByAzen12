@@ -1,5 +1,6 @@
 import { ExternalLink, KeyRound, LogIn, Settings2, ShieldAlert, X } from 'lucide-react';
 import { VK_CREATE_APP_URL, VK_DOCS_URL, VK_LIMITATION_TEXT, type VkUser } from '../lib/vk';
+import { coverImgOnError } from '../lib/cover';
 
 interface VkSettingsModalProps {
   open: boolean;
@@ -62,6 +63,7 @@ export function VkSettingsModal({
                 src={user.photo_200 || user.photo_100}
                 alt=""
                 className="h-11 w-11 rounded-full border border-white/15 object-cover grayscale"
+                onError={(event) => coverImgOnError(event, `vk-modal-${user.id}`, user.first_name || 'VK', 'MUSIC')}
               />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium">

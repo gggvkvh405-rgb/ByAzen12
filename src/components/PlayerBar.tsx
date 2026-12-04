@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { RepeatMode, Track } from '../lib/types';
 import { formatTime } from '../lib/format';
+import { coverImgOnError } from '../lib/cover';
 
 const RATES = [0.75, 1, 1.25, 1.5, 2];
 
@@ -85,7 +86,12 @@ export function PlayerBar({
         <div className="flex min-w-0 flex-1 items-center gap-3 sm:w-[28%] sm:flex-none">
           <div className="relative h-12 w-12 shrink-0 overflow-hidden border border-white/10 bg-panel sm:h-14 sm:w-14">
             {track ? (
-              <img src={track.cover} alt="" className="h-full w-full object-cover grayscale" />
+              <img
+                src={track.cover}
+                alt=""
+                className="h-full w-full object-cover grayscale"
+                onError={(event) => coverImgOnError(event, track.id, track.title, track.artist)}
+              />
             ) : (
               <span className="grid h-full w-full place-items-center">
                 <span className="h-4 w-4 rounded-full border border-white/25" />

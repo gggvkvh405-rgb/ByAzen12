@@ -2,6 +2,7 @@ import { Heart, Pause, Play } from 'lucide-react';
 import type { Track } from '../lib/types';
 import { formatTime } from '../lib/format';
 import { prefetchTrackStream } from '../lib/sources';
+import { coverImgOnError } from '../lib/cover';
 import { Equalizer } from './Equalizer';
 
 interface TrackListProps {

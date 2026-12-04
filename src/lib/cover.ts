@@ -87,3 +87,23 @@ export function makeCover(seed: string, title = '', subtitle = ''): string {
 
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
+
+/**
+ * Единый обработчик сломанных обложек (i.ytimg.com / vk / любые недоступные хосты):
+ * подменяем на процедурную монохромную обложку ровно один раз на элемент.
+ */
+export function coverImgOnError(
+  event: { currentTarget: HTMLImageElement },
+  seed: string,
+  title = 'AZEN',
+  subtitle?: string,
+): void {
+  const img = event.currentTarget;
+  try {
+    if (img.dataset.byazenFallback === '1') return;
+    img.dataset.byazenFallback = '1';
+    img.src = makeCover(seed || 'azen', title, subtitle || 'MUSIC · MONO');
+  } catch {
+    /* noop — даже обложка не критична */
+  }
+}

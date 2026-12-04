@@ -36,7 +36,7 @@ import { PlayerBar } from './components/PlayerBar';
 import { VkSettingsModal } from './components/VkSettingsModal';
 import { DotifyIcon, VkIcon, YandexIcon, YouTubeIcon } from './components/Icons';
 import { tracks as libraryTracks, genreList } from './data/tracks';
-import { makeCover } from './lib/cover';
+import { makeCover, coverImgOnError } from './lib/cover';
 import { formatTime, pluralTracks } from './lib/format';
 import {
   downloadExe,
@@ -51,11 +51,13 @@ import {
   deezerChart,
   detectSearchIntent,
   invalidateCachedStream,
+  resolveHitmoStreamUrl,
   resolveInstantStream,
   resolveYouTubeAudioStream,
   searchAllFast,
   searchAudius,
   searchDeezer,
+  searchHitmoFull,
   searchITunes,
   searchJamendoFull,
   searchSaavnFull,
@@ -162,6 +164,7 @@ export default function App() {
     url: string;
     duration?: number;
     youtubeId?: string;
+    cover?: string;
   } | null>(null);
 
   const [vkSettingsOpen, setVkSettingsOpen] = useState(false);
@@ -190,7 +193,14 @@ export default function App() {
   /* ---------------------------- плеер ---------------------------- */
 
   const patchTrackStream = useCallback(
-    (trackId: string, url: string, fullDuration?: number, ytId?: string, isPreview = false) => {
+    (
+      trackId: string,
+      url: string,
+      fullDuration?: number,
+      ytId?: string,
+      isPreview = false,
+      cover?: string,
+    ) => {
       const updater = (items: Track[]) =>
         items.map((item) =>
           item.id === trackId
@@ -200,6 +210,7 @@ export default function App() {
                 preview: isPreview,
                 duration: fullDuration || item.duration,
                 youtubeId: ytId || item.youtubeId,
+                cover: cover || item.cover,
               }
             : item,
         );
@@ -216,17 +227,17 @@ export default function App() {
 
   // Безопасно обновляем поток на прямой 320kbps ТОЛЬКО когда трек не играет, чтобы не рвать уже звучащую песню!
   const upgradeStreamQuietly = useCallback(
-    (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
+    (trackId: string, url: string, fullDuration?: number, ytId?: string, cover?: string) => {
       const audio = audioRef.current;
       const playingHtmlAudio =
         current?.id === trackId && audio && !audio.paused && audio.currentTime > 0.3;
       const playingYtAudio =
         current?.id === trackId && current?.src?.startsWith('yt:') && isPlaying;
       if (playingHtmlAudio || playingYtAudio) {
-        pendingFullUpgradeRef.current = { trackId, url, duration: fullDuration, youtubeId: ytId };
+        pendingFullUpgradeRef.current = { trackId, url, duration: fullDuration, youtubeId: ytId, cover };
         return;
       }
-      patchTrackStream(trackId, url, fullDuration, ytId, false);
+      patchTrackStream(trackId, url, fullDuration, ytId, false, cover);
     },
     [current?.id, current?.src, isPlaying, patchTrackStream],
   );
@@ -254,7 +265,7 @@ export default function App() {
       setResolvingTrackId(track.id);
       void resolveInstantStream(track, (full) => {
         if (full.url && !full.url.startsWith('yt:')) {
-          upgradeStreamQuietly(track.id, full.url, full.duration, full.youtubeId);
+          upgradeStreamQuietly(track.id, full.url, full.duration, full.youtubeId, full.cover);
         }
       }).then((resolved) => {
         setResolvingTrackId((id) => (id === track.id ? null : id));
@@ -265,9 +276,10 @@ export default function App() {
             preview: false,
             duration: resolved.duration || track.duration,
             youtubeId: resolved.youtubeId || track.youtubeId,
+            cover: resolved.cover || track.cover,
           };
           const updatedList = list.map((t) => (t.id === track.id ? readyTrack : t));
-          patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId, false);
+          patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId, false, resolved.cover);
           setQueue(updatedList);
           const nextIndex = updatedList.findIndex((t) => t.id === track.id);
           setIndex(nextIndex >= 0 ? nextIndex : 0);
@@ -424,7 +436,7 @@ export default function App() {
         setResolvingTrackId(current.id);
         void resolveInstantStream(current, (full) => {
           if (full.url && !full.url.startsWith('yt:')) {
-            upgradeStreamQuietly(current.id, full.url, full.duration, full.youtubeId);
+            upgradeStreamQuietly(current.id, full.url, full.duration, full.youtubeId, full.cover);
           }
         }).then((resolved) => {
           setResolvingTrackId((id) => (id === current.id ? null : id));
@@ -435,6 +447,7 @@ export default function App() {
               resolved.duration,
               resolved.youtubeId,
               false,
+              resolved.cover,
             );
             if (resolved.duration && resolved.duration > 0) setDuration(resolved.duration);
             setIsPlaying(true);
@@ -462,16 +475,28 @@ export default function App() {
           searchSaavnFull(query),
           searchAudius(query),
           searchJamendoFull(current.title || query),
-        ]).then(([ytRes, svRes, auRes, jmRes]) => {
+          searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
+            const best = list[0];
+            if (!best?.src) return [];
+            const finalUrl = await resolveHitmoStreamUrl(best.src);
+            return finalUrl ? [{ ...best, src: finalUrl }] : [];
+          }),
+        ]).then(([ytRes, svRes, auRes, jmRes, hmRes]) => {
           const directYt = ytRes.status === 'fulfilled' ? ytRes.value : null;
           const svList = svRes.status === 'fulfilled' ? svRes.value : [];
           const auList = auRes.status === 'fulfilled' ? auRes.value : [];
           const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
-          const altUrl = directYt || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
+          const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
+          const altUrl = directYt || hmList[0]?.src || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
           const altDur =
-            svList[0]?.duration || auList[0]?.duration || jmList[0]?.duration || current.duration;
+            hmList[0]?.duration ||
+            svList[0]?.duration ||
+            auList[0]?.duration ||
+            jmList[0]?.duration ||
+            current.duration;
+          const altCover = hmList[0]?.cover;
           if (altUrl) {
-            patchTrackStream(current.id, altUrl, altDur, videoId, false);
+            patchTrackStream(current.id, altUrl, altDur, videoId, false, altCover);
             setIsPlaying(true);
           } else {
             setIsPlaying(false);
@@ -984,20 +1009,40 @@ export default function App() {
               searchAudius(query),
               searchJamendoFull(current.title || query),
               current.youtubeId ? resolveYouTubeAudioStream(current.youtubeId, 2600) : Promise.resolve(null),
-            ]).then(([svRes, auRes, jmRes, ytRes]) => {
+              searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
+                const resolved = await Promise.all(
+                  list.slice(0, 3).map(async (t) => ({
+                    src: (await resolveHitmoStreamUrl(t.src || '')) as string,
+                    cover: t.cover,
+                    duration: t.duration,
+                  })),
+                );
+                return resolved.filter((r) => Boolean(r.src));
+              }),
+            ]).then(([svRes, auRes, jmRes, ytRes, hmRes]) => {
               const svList = svRes.status === 'fulfilled' ? svRes.value : [];
               const auList = auRes.status === 'fulfilled' ? auRes.value : [];
               const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
               const ytDirect = ytRes.status === 'fulfilled' ? ytRes.value : null;
+              const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
               const candidates = [
                 ytDirect,
+                ...hmList.map((t) => t.src),
                 ...svList.map((t) => t.src),
                 ...auList.map((t) => t.src),
                 ...jmList.map((t) => t.src),
               ].filter((u): u is string => Boolean(u && u !== failedSrc));
 
               if (candidates[0]) {
-                patchTrackStream(current.id, candidates[0], current.duration, current.youtubeId, false);
+                const hmMatch = hmList.find((t) => t.src === candidates[0]);
+                patchTrackStream(
+                  current.id,
+                  candidates[0],
+                  hmMatch?.duration || current.duration,
+                  current.youtubeId,
+                  false,
+                  hmMatch?.cover,
+                );
                 setIsPlaying(true);
               } else {
                 setIsPlaying(false);
@@ -1549,6 +1594,9 @@ export default function App() {
                     src={vkUser.photo_200 || vkUser.photo_100}
                     alt=""
                     className="h-14 w-14 rounded-full border border-white/15 object-cover grayscale"
+                    onError={(event) =>
+                      coverImgOnError(event, `vk-user-${vkUser.id}`, vkUser.first_name || 'VK', 'MUSIC')
+                    }
                   />
                   <div className="min-w-0 flex-1">
                     <p className="font-display text-lg">
@@ -1725,7 +1773,7 @@ export default function App() {
                   className="flex w-full items-center gap-3 border-b border-white/[0.06] px-5 py-3 text-left transition-colors hover:bg-white/[0.04]"
                 >
                   <span className="w-5 text-[10px] tabular-nums text-white/30">{i + 1}</span>
-                  <img src={track.cover} alt="" className="h-10 w-10 border border-white/10 object-cover grayscale" />
+                  <img src={track.cover} alt="" className="h-10 w-10 border border-white/10 object-cover grayscale" onError={(event) => coverImgOnError(event, track.id, track.title, track.artist)} />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-[13px] text-white/85">{track.title}</span>
                     <span className="mt-0.5 block truncate text-[11px] text-white/35">{track.artist}</span>

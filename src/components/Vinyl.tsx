@@ -1,3 +1,5 @@
+import { coverImgOnError } from '../lib/cover';
+
 interface VinylProps {
   cover: string;
   title: string;
@@ -15,6 +17,7 @@ export function Vinyl({ cover, title, playing, size = 260 }: VinylProps) {
         className="relative z-10 border border-white/15 bg-panel object-cover grayscale shadow-[0_24px_80px_rgba(0,0,0,0.65)]"
         style={{ width: size, height: size }}
         draggable={false}
+        onError={(event) => coverImgOnError(event, title || 'azen', title, 'MUSIC · MONO')}
       />
       <div
         className="vinyl-slide"
