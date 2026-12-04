@@ -43,6 +43,7 @@ import {
   downloadPortableHtml,
   hasEmbeddedExe,
   isDesktopApp,
+  streamBridgeUrl,
   toggleAppFullscreen,
 } from './lib/downloads';
 import { getOfflineTrackUrl } from './lib/synth';
@@ -51,24 +52,19 @@ import {
   deezerChart,
   detectSearchIntent,
   invalidateCachedStream,
-  resolveHitmoStreamUrl,
   resolveInstantStream,
-  resolveYouTubeAudioStream,
+  resolveAlternateStream,
   searchAllFast,
   searchAudius,
   searchDeezer,
-  searchHitmoFull,
   searchITunes,
   isHitmoStreamUrl,
-  searchJamendoFull,
-  searchSaavnFull,
   searchSpotifyPlayable,
   searchVkCatalogPlayable,
   searchYandexMusic,
   searchYouTube,
   searchYouTubeTracks,
 } from './lib/sources';
-import { searchSoundCloudFull } from './lib/soundcloud';
 import {
   VK_KEYS,
   VK_LIMITATION_TEXT,
@@ -298,6 +294,43 @@ export default function App() {
     [current?.id, flash, patchTrackStream, queue, upgradeStreamQuietly],
   );
 
+  // Единый путь восстановления «молчащего» потока (завис на 0:00 или <audio> onError).
+  // Пробует SoundCloud → Hitmo → Saavn → Audius → Jamendo → прямой YouTube-поток;
+  // в exe каждый найденный URL играет через нативный мост byazen.app/stream/<b64>.
+  const fallbackBurnedRef = useRef(new Map<string, Set<string>>());
+  const fallbackInFlightRef = useRef(new Set<string>());
+  const runCrossSourceFallback = useCallback(
+    (track: Track, failedSrc?: string | null) => {
+      if (!track?.id) return;
+      if (fallbackInFlightRef.current.has(track.id)) return;
+      fallbackInFlightRef.current.add(track.id);
+      invalidateCachedStream(track);
+      const burned = fallbackBurnedRef.current.get(track.id) ?? new Set<string>();
+      const failed = (failedSrc || '').trim();
+      if (failed) burned.add(failed);
+      fallbackBurnedRef.current.set(track.id, burned);
+      void resolveAlternateStream(track, [...burned])
+        .then((alt) => {
+          if (alt?.url) {
+            burned.add(alt.url);
+            patchTrackStream(track.id, alt.url, alt.duration, track.youtubeId, false, alt.cover);
+            setIsPlaying(true);
+          } else {
+            setIsPlaying(false);
+            flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
+          }
+        })
+        .catch(() => {
+          setIsPlaying(false);
+          flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
+        })
+        .finally(() => {
+          fallbackInFlightRef.current.delete(track.id);
+        });
+    },
+    [flash, patchTrackStream],
+  );
+
   const togglePlay = useCallback(() => {
     if (!current?.src && !current?.youtubeId) return;
     setIsPlaying((p) => !p);
@@ -471,45 +504,26 @@ export default function App() {
       if (current.duration > 0) setDuration((d) => (d > 0 ? d : current.duration));
       void ytAudioEngine.loadAndPlay(videoId, isPlaying).catch(() => {
         if (!isPlaying) return;
-        invalidateCachedStream(current);
-        const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
-        void Promise.allSettled([
-          resolveYouTubeAudioStream(videoId, 2800),
-          searchSaavnFull(query),
-          searchAudius(query),
-          searchJamendoFull(current.title || query),
-          searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
-            const best = list[0];
-            if (!best?.src) return [];
-            const finalUrl = await resolveHitmoStreamUrl(best.src);
-            return finalUrl ? [{ ...best, src: finalUrl }] : [];
-          }),
-          searchSoundCloudFull(query),
-        ]).then(([ytRes, svRes, auRes, jmRes, hmRes, scRes]) => {
-          const directYt = ytRes.status === 'fulfilled' ? ytRes.value : null;
-          const svList = svRes.status === 'fulfilled' ? svRes.value : [];
-          const auList = auRes.status === 'fulfilled' ? auRes.value : [];
-          const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
-          const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
-          const scList: Track[] = scRes.status === 'fulfilled' ? scRes.value : [];
-          const altUrl = directYt || hmList[0]?.src || scList[0]?.src || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
-          const altDur =
-            hmList[0]?.duration ||
-            scList[0]?.duration ||
-            svList[0]?.duration ||
-            auList[0]?.duration ||
-            jmList[0]?.duration ||
-            current.duration;
-          const altCover = hmList[0]?.cover || scList[0]?.cover;
-          if (altUrl) {
-            patchTrackStream(current.id, altUrl, altDur, videoId, false, altCover);
-            setIsPlaying(true);
-          } else {
-            setIsPlaying(false);
-            flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
-          }
-        });
+        runCrossSourceFallback(current, current.src);
       });
+      // Сторож зависшего YouTube-iframe (ТСПУ душит video/аудио-пакеты: позиция вечно 0:00, onError НЕ приходит).
+      // Через 8 с движемся дальше сами — SoundCloud/Hitmo/Saavn/…, не дожидаясь чуда.
+      if (isPlaying) {
+        const stalled = current;
+        const timer = window.setTimeout(() => {
+          try {
+            if (ytAudioEngine.getCurrentTime() < 0.5) {
+              ytAudioEngine.stop();
+              runCrossSourceFallback(stalled, stalled.src);
+            }
+          } catch {
+            /* движок недоступен — что ж, пробуем альтернативные источники */
+            ytAudioEngine.stop();
+            runCrossSourceFallback(stalled, stalled.src);
+          }
+        }, 8000);
+        return () => window.clearTimeout(timer);
+      }
       return;
     }
 
@@ -520,8 +534,14 @@ export default function App() {
       : current.synthId && current.source === 'local'
         ? getOfflineTrackUrl(current.synthId)
         : current.src;
-    if (audio.getAttribute('src') !== resolvedSrc) {
-      audio.src = resolvedSrc;
+    // Внутри ByAzen.exe КАЖДЫЙ прямой https-поток играем через нативный мост
+    // https://byazen.app/stream/<base64url(url)>: WinHTTP → audio/mpeg 200/206,
+    // никаких CORS/реферерных заглушек и HTML вместо звука. В браузере — как есть.
+    const playableSrc = resolvedSrc.startsWith('https://')
+      ? streamBridgeUrl(resolvedSrc) ?? resolvedSrc
+      : resolvedSrc;
+    if (audio.getAttribute('src') !== playableSrc) {
+      audio.src = playableSrc;
       audio.load();
     }
     if (isPlaying) {
@@ -531,7 +551,21 @@ export default function App() {
     } else {
       audio.pause();
     }
-  }, [current, isPlaying, flash, patchTrackStream, resolvingTrackId, upgradeStreamQuietly]);
+    // Сторож: прямой CDN не ответил (readyState<2 в первые секунды) — сами уходим на SoundCloud/Hitmo/Saavn/…
+    if (isPlaying && !resolvedSrc.startsWith('synth:') && !resolvedSrc.startsWith('blob:')) {
+      const stalled = current;
+      const timer = window.setTimeout(() => {
+        try {
+          if (audio.readyState < 2 && audio.currentTime < 0.1) {
+            runCrossSourceFallback(stalled, resolvedSrc);
+          }
+        } catch {
+          runCrossSourceFallback(stalled, resolvedSrc);
+        }
+      }, 6000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [current, isPlaying, flash, patchTrackStream, resolvingTrackId, upgradeStreamQuietly, runCrossSourceFallback]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = muted ? 0 : volume;
@@ -1007,57 +1041,8 @@ export default function App() {
         onError={() => {
           if (!current?.src || current.src.startsWith('yt:')) return;
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
-            invalidateCachedStream(current);
-            const failedSrc = current.src;
-            const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
-            void Promise.allSettled([
-              searchSaavnFull(query),
-              searchAudius(query),
-              searchJamendoFull(current.title || query),
-              current.youtubeId ? resolveYouTubeAudioStream(current.youtubeId, 2600) : Promise.resolve(null),
-              searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
-                const resolved = await Promise.all(
-                  list.slice(0, 3).map(async (t) => ({
-                    src: (await resolveHitmoStreamUrl(t.src || '')) as string,
-                    cover: t.cover,
-                    duration: t.duration,
-                  })),
-                );
-                return resolved.filter((r) => Boolean(r.src));
-              }),
-              searchSoundCloudFull(query),
-            ]).then(([svRes, auRes, jmRes, ytRes, hmRes, scRes]) => {
-              const svList = svRes.status === 'fulfilled' ? svRes.value : [];
-              const auList = auRes.status === 'fulfilled' ? auRes.value : [];
-              const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
-              const ytDirect = ytRes.status === 'fulfilled' ? ytRes.value : null;
-              const hmList = hmRes.status === 'fulfilled' ? hmRes.value : [];
-              const scList: Track[] = scRes.status === 'fulfilled' ? scRes.value : [];
-              const candidates = [
-                ytDirect,
-                ...hmList.map((t) => t.src),
-                ...scList.map((t) => t.src),
-                ...svList.map((t) => t.src),
-                ...auList.map((t) => t.src),
-                ...jmList.map((t) => t.src),
-              ].filter((u): u is string => Boolean(u && u !== failedSrc));
-
-              if (candidates[0]) {
-                const hmMatch = hmList.find((t) => t.src === candidates[0]);
-                patchTrackStream(
-                  current.id,
-                  candidates[0],
-                  hmMatch?.duration || current.duration,
-                  current.youtubeId,
-                  false,
-                  hmMatch?.cover,
-                );
-                setIsPlaying(true);
-              } else {
-                setIsPlaying(false);
-                flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
-              }
-            });
+            // Единый путь восстановления: SoundCloud → Hitmo → Saavn → Audius → Jamendo → YouTube.
+            runCrossSourceFallback(current, current.src);
             return;
           }
           setIsPlaying(false);

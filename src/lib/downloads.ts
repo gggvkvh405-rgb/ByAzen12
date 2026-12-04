@@ -75,11 +75,14 @@ export function isDesktopBridge(): boolean {
 
 /**
  * URL для <audio> внутри ByAzen.exe: https://byazen.app/stream/<base64url(url)>.
- * Нативный AudioStreamHandler скачивает MP3 через WinHTTP (с Referer Hitmo и Range)
- * и отдаёт в WebView2 как audio/mpeg (200/206) — мгновенно и без HTML-ошибок.
+ * Нативный AudioStreamHandler скачивает MP3 через WinHTTP (с Referer зеркала и Range)
+ * и отдаёт в WebView2 как audio/mpeg (200/206) — мгновенно, без CORS/реферерных заглушек
+ * и без промежуточных HTML-страниц вместо звука.
+ * Работает для ЛЮБОГО прямого https-аудио: Hitmo, SoundCloud (cf-media), Saavn, Jamendo, Archive.
  */
-export function hitmoBridgeUrl(url: string): string | null {
+export function streamBridgeUrl(url: string): string | null {
   if (!isDesktopBridge()) return null;
+  if (!url || !/^https:\/\//i.test(url)) return null;
   const cached = hitmoBridgeCache.get(url);
   if (cached) return cached;
   try {
@@ -90,6 +93,10 @@ export function hitmoBridgeUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function hitmoBridgeUrl(url: string): string | null {
+  return streamBridgeUrl(url);
 }
 
 /**

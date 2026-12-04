@@ -1733,6 +1733,71 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
   }
 }
 
+export interface AlternateStreamResult {
+  url: string;
+  duration?: number;
+  cover?: string;
+}
+
+/**
+ * Параллельный поиск АЛЬТЕРНАТИВ для зависшего/сломавшегося трека.
+ * Приоритет: SoundCloud (прямой MP3) → Hitmo (рус. каталог) → JioSaavn 320k → Audius → Jamendo → YouTube (прямой googlevideo).
+ * Используется и onError аудио-элемента, и сторожевым таймером зависания — один и тот же путь восстановления везде.
+ */
+export async function resolveAlternateStream(
+  track: Track,
+  failedUrls?: string | Array<string | null | undefined> | null,
+): Promise<AlternateStreamResult | null> {
+  const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
+  const title = (track.title || query).trim();
+  const failedList = Array.isArray(failedUrls)
+    ? failedUrls
+    : failedUrls
+      ? [failedUrls]
+      : [];
+  const failed = new Set<string>(
+    failedList.map((u) => (u || '').trim()).filter((u) => Boolean(u)),
+  );
+  const ok = (u?: string | null): u is string => {
+    const v = (u || '').trim();
+    return Boolean(v) && !failed.has(v);
+  };
+  const pick = (list: Track[]): AlternateStreamResult | null => {
+    const m = list.find((t) => ok(t?.src));
+    return m ? { url: m.src as string, duration: m.duration || track.duration, cover: m.cover } : null;
+  };
+  const [sc, hm, sv, au, jm, yt] = await Promise.allSettled([
+    searchSoundCloudFull(query),
+    searchHitmoFull(query, undefined, 'spotify', 'Hitmo · Полный MP3').then(async (list) => {
+      const out: Track[] = [];
+      for (const t of list.slice(0, 3)) {
+        const finalUrl = await resolveHitmoStreamUrl(t.src || '');
+        if (finalUrl) out.push({ ...t, src: finalUrl });
+        if (out.length >= 2) break;
+      }
+      return out;
+    }),
+    searchSaavnFull(query),
+    searchAudius(query),
+    searchJamendoFull(title),
+    track.youtubeId ? resolveYouTubeAudioStream(track.youtubeId, 2600) : Promise.resolve(null as string | null),
+  ]);
+  const scList = sc.status === 'fulfilled' ? sc.value : [];
+  const hmList = hm.status === 'fulfilled' ? hm.value : [];
+  const svList = sv.status === 'fulfilled' ? sv.value : [];
+  const auList = au.status === 'fulfilled' ? au.value : [];
+  const jmList = jm.status === 'fulfilled' ? jm.value : [];
+  const ytDirect = yt.status === 'fulfilled' ? yt.value : null;
+  return (
+    pick(scList) ||
+    pick(hmList) ||
+    pick(svList) ||
+    pick(auList) ||
+    pick(jmList) ||
+    (ok(ytDirect) ? { url: ytDirect as string, duration: track.duration } : null)
+  );
+}
+
 export async function resolveInstantStream(
   track: Track,
   onFullUpgrade?: (full: ResolvedStreamResult) => void,
