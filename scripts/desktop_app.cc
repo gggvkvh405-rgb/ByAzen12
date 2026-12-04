@@ -195,6 +195,24 @@ private:
   std::atomic<ULONG> m_refs{1};
 };
 
+// Достаём URI запроса из WebResourceRequested-аргументов.
+// ВАЖНО: get_ResourceContext НЕ используем — в старых WebView2 Runtime этот метод
+// может отсутствовать, тогда вызов мимо реальной vtable = нарушение доступа = вылет приложения.
+static std::wstring request_uri_of(ICoreWebView2WebResourceRequestedEventArgs *args) {
+  std::wstring uri;
+  if (!args) return uri;
+  ICoreWebView2WebResourceRequest *request = nullptr;
+  if (SUCCEEDED(args->get_Request(&request)) && request) {
+    LPWSTR rawUri = nullptr;
+    if (SUCCEEDED(request->get_Uri(&rawUri)) && rawUri) {
+      uri = rawUri;
+      CoTaskMemFree(rawUri);
+    }
+    request->Release();
+  }
+  return uri;
+}
+
 // Serves https://byazen.app/ directly from RAM (no temp/dropper files on disk!)
 class InMemoryAppServer : public ICoreWebView2WebResourceRequestedEventHandler {
 public:
@@ -224,11 +242,12 @@ public:
       ICoreWebView2 * /*sender*/,
       ICoreWebView2WebResourceRequestedEventArgs *args) override {
     if (!args || !m_env) return S_OK;
-    // ВАЖНО: WebResourceRequested вызывается у ВСЕХ обработчиков события,
-    // поэтому отвечаем только на запрос документа — остальные отдаём без put_Response.
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-    if (FAILED(args->get_ResourceContext(&context))) return S_OK;
-    if (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) return S_OK;
+    try {
+    // WebResourceRequested вызывается у ВСЕХ обработчиков события.
+    // Те запросы, что ведут на наш аудио-мост (/stream/…), отдаём AudioStreamHandler'у,
+    // всё остальное обслуживаем мы (HTML из RAM). Контекст НЕ вызываем — см. request_uri_of.
+    const std::wstring uri = request_uri_of(args);
+    if (uri.find(L"/stream/") != std::wstring::npos) return S_OK;
 
     IStream *stream = SHCreateMemStream(
         reinterpret_cast<const BYTE *>(kByAzenAppHtml),
@@ -246,6 +265,9 @@ public:
     }
     stream->Release();
     return S_OK;
+    } catch (...) {
+      return S_OK;
+    }
   }
 
 private:
@@ -537,30 +559,15 @@ public:
       ICoreWebView2 * /*sender*/,
       ICoreWebView2WebResourceRequestedEventArgs *args) override {
     if (!args || !m_env) return S_OK;
-
-    // Отвечаем ТОЛЬКО на медиа-запросы /stream/* — на всё остальное ничего не кладём,
-    // иначе наш ответ 404 перекроет документ, отданный InMemoryAppServer.
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-    if (FAILED(args->get_ResourceContext(&context))) return S_OK;
-    if (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA) return S_OK;
-
-    ICoreWebView2WebResourceRequest *request = nullptr;
-    std::wstring uri;
-    if (SUCCEEDED(args->get_Request(&request)) && request) {
-      LPWSTR rawUri = nullptr;
-      if (SUCCEEDED(request->get_Uri(&rawUri)) && rawUri) {
-        uri = rawUri;
-        CoTaskMemFree(rawUri);
-      }
-      request->Release();
-    }
-
+    try {
+    // Отвечаем ТОЛЬКО на запросы /stream/ — всё остальное отдаём InMemoryAppServer.
+    // Контекст НЕ вызываем (см. request_uri_of). Если маркер не найден — просто выходим,
+    // ничего не кладя в put_Response.
+    const std::wstring uri = request_uri_of(args);
     const std::wstring marker = L"/stream/";
     size_t markerPos = uri.find(marker);
-    std::string target;
-    if (markerPos != std::wstring::npos) {
-      target = decode_base64url(uri.substr(markerPos + marker.size()));
-    }
+    if (markerPos == std::wstring::npos) return S_OK;
+    std::string target = decode_base64url(uri.substr(markerPos + marker.size()));
 
     if (target.rfind("https://", 0) != 0) {
       std::vector<unsigned char> empty;
@@ -604,6 +611,9 @@ public:
       Respond(m_env, args, 200, L"OK", "audio/mpeg", body, "");
     }
     return S_OK;
+    } catch (...) {
+      return S_OK;
+    }
   }
 
   explicit AudioStreamHandler(ICoreWebView2Environment *env) : m_env(env) {
