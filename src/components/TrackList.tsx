@@ -97,11 +97,6 @@ export function TrackList({
                 >
                   {track.title}
                 </span>
-                {track.preview && (
-                  <span className="shrink-0 border border-white/15 px-1.5 py-0.5 text-[8px] tracking-[0.18em] text-white/40">
-                    30 СЕК
-                  </span>
-                )}
               </span>
               <span className="mt-1 block truncate text-xs text-white/40">
                 {track.artist}

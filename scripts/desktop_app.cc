@@ -478,6 +478,11 @@ static std::string winhttp_request(
 }
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
+  // Разрешаем мгновенный автозапуск аудио (HTML5 Audio + скрытый YouTube Audio Engine) без повторных кликов!
+  SetEnvironmentVariableW(
+      L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+      L"--autoplay-policy=no-user-gesture-required --disable-features=PreloadMediaEngagementData,MediaEngagementBypassAutoplayPolicies");
+
   try {
     webview::webview app(false, nullptr);
     app.set_title("ByAzen — MUSIC · MONO");

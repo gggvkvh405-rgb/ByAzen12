@@ -27,6 +27,7 @@ const INVIDIOUS_INSTANCES = [
 const SAAVN_INSTANCES = [
   'https://saavn.dev',
   'https://jiosaavn-api-privatecvc2.vercel.app',
+  'https://saavn.me',
 ];
 
 const ARCHIVE_SEARCH = 'https://archive.org/advancedsearch.php';
@@ -184,20 +185,23 @@ export function deduplicateTracks(lists: Track[][]): Track[] {
   const seen = new Map<string, Track>();
   for (const list of lists) {
     for (const track of list) {
+      // Отсекаем любые короткие урезанные ролики/превью <= 35 сек!
+      if (track.preview) continue;
+      if (track.duration > 0 && track.duration <= 35 && track.source !== 'local' && track.source !== 'file') {
+        continue;
+      }
       const key = normKey(track.artist, track.title) || track.id;
       const existing = seen.get(key);
       if (!existing) {
-        seen.set(key, track);
+        seen.set(key, { ...track, preview: false });
       } else {
-        // Приоритет №1: полный трек (!preview). Приоритет №2: трек с youtubeId (полная длительность) + студийная обложка.
-        // Запрещаем перезаписывать полный трек (или трек с youtubeId) 30-секундным preview!
-        const existingFull = !existing.preview && (Boolean(existing.src) || Boolean(existing.youtubeId));
-        const candidateFull = !track.preview && (Boolean(track.src) || Boolean(track.youtubeId));
-        if (!existingFull && candidateFull) {
+        const existingDirect = Boolean(existing.src && !existing.src.startsWith('yt:'));
+        const candidateDirect = Boolean(track.src && !track.src.startsWith('yt:'));
+        if (!existingDirect && candidateDirect) {
           seen.set(key, {
             ...track,
             cover: track.cover || existing.cover,
-            src: !track.preview ? track.src : undefined,
+            src: track.src,
             preview: false,
             youtubeId: track.youtubeId || existing.youtubeId,
             streamQuery: track.streamQuery || existing.streamQuery,
@@ -207,8 +211,8 @@ export function deduplicateTracks(lists: Track[][]): Track[] {
           seen.set(key, {
             ...existing,
             cover: existing.cover || track.cover,
-            src: existingFull ? existing.src : existing.src || track.src,
-            preview: existingFull ? false : existing.preview && track.preview,
+            src: existingDirect ? existing.src : existing.src || track.src,
+            preview: false,
             youtubeId: existing.youtubeId || track.youtubeId,
             streamQuery: existing.streamQuery || track.streamQuery,
             duration: Math.max(existing.duration || 0, track.duration || 0),
@@ -235,7 +239,6 @@ function mapDeezer(
   item: DeezerTrack,
   overrideSource?: SourceKind,
   badge?: string,
-  allowPreviewSrc = false,
 ): Track {
   const artist = item.artist?.name || 'Deezer';
   const source = overrideSource || 'deezer';
@@ -248,11 +251,11 @@ function mapDeezer(
       item.album?.cover_big ||
       item.album?.cover_medium ||
       makeCover(`${source}-${item.id}`, item.title, artist),
-    src: allowPreviewSrc ? item.preview : undefined,
+    src: undefined,
     duration: asNumber(item.duration),
     genre: badge || 'Deezer · Полный поток',
     source,
-    preview: allowPreviewSrc,
+    preview: false,
     streamQuery: `${artist} - ${item.title}`,
     externalUrl: `https://www.deezer.com/track/${item.id}`,
   };
@@ -300,9 +303,9 @@ function deezerJsonp<T>(pathAndQuery: string, timeout = 4500): Promise<T> {
 
 export async function deezerChart(
   signal?: AbortSignal,
-  allowPreviewSrc = false,
+  _allowPreviewSrc = false,
 ): Promise<Track[]> {
-  const cacheKey = `deezer:__chart__:${allowPreviewSrc ? 'p' : 'f'}`;
+  const cacheKey = 'deezer:__chart__:full';
   const cached = getCachedTracks(cacheKey);
   if (cached) return cached;
   const data = await raceFirstSuccess([
@@ -310,9 +313,9 @@ export async function deezerChart(
     () => fetchJsonWithProxy<{ data?: DeezerTrack[] }>(`${DEEZER}/chart/0/tracks?limit=40`, signal),
   ]);
   const list = (data.data || [])
-    .filter((t) => t.preview || t.title)
-    .map((t) => mapDeezer(t, 'deezer', undefined, allowPreviewSrc));
-  warmTopTracks(list, 6);
+    .filter((t) => Boolean(t.title) && asNumber(t.duration) > 35)
+    .map((t) => mapDeezer(t, 'deezer'));
+  warmTopTracks(list, 10);
   setCachedTracks(cacheKey, list);
   return list;
 }
@@ -320,11 +323,11 @@ export async function deezerChart(
 export async function searchDeezer(
   query: string,
   signal?: AbortSignal,
-  allowPreviewSrc = false,
+  _allowPreviewSrc = false,
 ): Promise<Track[]> {
   const q = query.trim();
-  if (!q) return deezerChart(signal, allowPreviewSrc);
-  const key = `deezer:${allowPreviewSrc ? 'p' : 'f'}:${q.toLowerCase()}`;
+  if (!q) return deezerChart(signal);
+  const key = `deezer:full:${q.toLowerCase()}`;
   const cached = getCachedTracks(key);
   if (cached) return cached;
 
@@ -334,9 +337,9 @@ export async function searchDeezer(
     () => fetchJsonWithProxy<{ data?: DeezerTrack[] }>(`${DEEZER}/search?q=${encoded}&limit=35`, signal),
   ]);
   const list = (data.data || [])
-    .filter((t) => t.preview || t.title)
-    .map((t) => mapDeezer(t, 'deezer', undefined, allowPreviewSrc));
-  if (!allowPreviewSrc) warmTopTracks(list, 6);
+    .filter((t) => Boolean(t.title) && asNumber(t.duration) > 35)
+    .map((t) => mapDeezer(t, 'deezer'));
+  warmTopTracks(list, 8);
   setCachedTracks(key, list);
   return list;
 }
@@ -391,10 +394,10 @@ export async function searchITunes(
   query: string,
   signal?: AbortSignal,
   country = 'RU',
-  allowPreviewSrc = false,
+  _allowPreviewSrc = false,
 ): Promise<Track[]> {
   const q = query.trim() || 'top hits';
-  const key = `itunes:${country}:${allowPreviewSrc ? 'p' : 'f'}:${q.toLowerCase()}`;
+  const key = `itunes:${country}:full:${q.toLowerCase()}`;
   const cached = getCachedTracks(key);
   if (cached) return cached;
 
@@ -409,7 +412,7 @@ export async function searchITunes(
   ]);
 
   const list = (data.results || [])
-    .filter((t) => t.trackName)
+    .filter((t) => Boolean(t.trackName) && Math.round(asNumber(t.trackTimeMillis) / 1000) > 35)
     .map((t) => {
       const artist = t.artistName || 'Apple Music';
       const title = t.trackName || 'Без названия';
@@ -420,16 +423,16 @@ export async function searchITunes(
         artist,
         album: t.collectionName,
         cover: art || makeCover(`itunes-${t.trackId}`, title, artist),
-        src: allowPreviewSrc ? t.previewUrl : undefined,
+        src: undefined,
         duration: Math.round(asNumber(t.trackTimeMillis) / 1000),
         genre: t.primaryGenreName ? `${t.primaryGenreName} · Полный` : 'Apple · Полный поток',
         source: 'itunes' as const,
-        preview: allowPreviewSrc,
+        preview: false,
         streamQuery: `${artist} - ${title}`,
         externalUrl: `https://music.apple.com/search?term=${encodeURIComponent(`${artist} ${title}`)}`,
       };
     });
-  if (!allowPreviewSrc) warmTopTracks(list, 6);
+  warmTopTracks(list, 8);
   setCachedTracks(key, list);
   return list;
 }
@@ -475,24 +478,26 @@ export async function searchAudius(query: string, signal?: AbortSignal): Promise
     ),
   );
 
-  const list = data.items.map((t) => {
-    const artist = t.user?.name || 'Audius';
-    return {
-      id: `audius-${t.id}`,
-      title: t.title,
-      artist,
-      cover:
-        t.artwork?.['480x480'] ||
-        t.artwork?.['1000x1000'] ||
-        makeCover(`audius-${t.id}`, t.title, artist),
-      src: `${data.host}/v1/tracks/${t.id}/stream?app_name=ByAzen`,
-      duration: asNumber(t.duration),
-      genre: t.genre ? `${t.genre} · Полный` : 'Audius · Полный',
-      source: 'audius' as const,
-      preview: false,
-      externalUrl: `https://audius.co/tracks/${t.id}`,
-    };
-  });
+  const list = data.items
+    .filter((t) => asNumber(t.duration) > 35)
+    .map((t) => {
+      const artist = t.user?.name || 'Audius';
+      return {
+        id: `audius-${t.id}`,
+        title: t.title,
+        artist,
+        cover:
+          t.artwork?.['480x480'] ||
+          t.artwork?.['1000x1000'] ||
+          makeCover(`audius-${t.id}`, t.title, artist),
+        src: `${data.host}/v1/tracks/${t.id}/stream?app_name=ByAzen`,
+        duration: asNumber(t.duration),
+        genre: t.genre ? `${t.genre} · Полный` : 'Audius · Полный',
+        source: 'audius' as const,
+        preview: false,
+        externalUrl: `https://audius.co/tracks/${t.id}`,
+      };
+    });
   setCachedTracks(key, list);
   return list;
 }
@@ -709,6 +714,54 @@ interface InvidiousVideoResponse {
 
 export type YouTubeEmbedMode = 'youtube' | 'piped' | 'invidious';
 
+async function searchYouTubeDirectHtml(
+  query: string,
+  signal?: AbortSignal,
+): Promise<YouTubeItem[]> {
+  const html = await fetchText(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAQ%253D%253D`,
+    3800,
+    signal,
+  );
+  const marker = 'var ytInitialData = ';
+  const start = html.indexOf(marker);
+  if (start < 0) throw new Error('No ytInitialData');
+  const jsonStart = start + marker.length;
+  const end = html.indexOf(';</script>', jsonStart);
+  if (end < 0) throw new Error('No end of ytInitialData');
+  const raw = html.slice(jsonStart, end);
+
+  const items: YouTubeItem[] = [];
+  const seen = new Set<string>();
+  const videoRegex =
+    /"videoRenderer":\{"videoId":"([\w-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])*)"\}.*?"lengthText":\{(?:"accessibility":\{[^}]+\},)?"simpleText":"([\d:]+)"\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = videoRegex.exec(raw)) !== null && items.length < 25) {
+    const id = m[1];
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const title = m[2].replace(/\\"/g, '"').replace(/\\u0026/g, '&');
+    const parts = m[3].split(':').map((n) => Number(n) || 0);
+    const duration =
+      parts.length === 3
+        ? parts[0] * 3600 + parts[1] * 60 + parts[2]
+        : parts.length === 2
+          ? parts[0] * 60 + parts[1]
+          : parts[0] || 0;
+    if (duration <= 35 || duration > 1200) continue;
+    items.push({
+      id,
+      title,
+      channel: 'YouTube Music',
+      thumbnail: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+      duration,
+      url: `https://music.youtube.com/watch?v=${id}`,
+    });
+  }
+  if (!items.length) throw new Error('Empty direct YT parse');
+  return items;
+}
+
 export async function searchYouTube(
   query: string,
   signal?: AbortSignal,
@@ -721,7 +774,7 @@ export async function searchYouTube(
   const pipedTasks = PIPED_INSTANCES.map((base) => async (): Promise<YouTubeItem[]> => {
     const data = await fetchJson<{ items?: PipedItem[] }>(
       `${base}/search?filter=music_songs&q=${encodeURIComponent(q)}`,
-      5000,
+      3800,
       signal,
     );
     const items = (data.items || [])
@@ -737,7 +790,7 @@ export async function searchYouTube(
           url: id ? `https://music.youtube.com/watch?v=${id}` : '',
         };
       })
-      .filter((item) => Boolean(item.id));
+      .filter((item) => Boolean(item.id) && (item.duration === 0 || item.duration > 35));
     if (!items.length) throw new Error('Empty Piped');
     return items;
   });
@@ -745,11 +798,11 @@ export async function searchYouTube(
   const invidiousTasks = INVIDIOUS_INSTANCES.map((base) => async (): Promise<YouTubeItem[]> => {
     const data = await fetchJson<InvidiousSearchItem[]>(
       `${base}/api/v1/search?q=${encodeURIComponent(q)}&type=video`,
-      5000,
+      3800,
       signal,
     );
     const items = (Array.isArray(data) ? data : [])
-      .filter((v) => v.videoId && asNumber(v.lengthSeconds) > 25 && asNumber(v.lengthSeconds) < 1200)
+      .filter((v) => v.videoId && asNumber(v.lengthSeconds) > 35 && asNumber(v.lengthSeconds) < 1200)
       .slice(0, 25)
       .map((v) => {
         const id = v.videoId || '';
@@ -767,7 +820,9 @@ export async function searchYouTube(
     return items;
   });
 
-  const result = await raceFirstSuccess([...pipedTasks, ...invidiousTasks]);
+  const directHtmlTask = () => searchYouTubeDirectHtml(q, signal);
+
+  const result = await raceFirstSuccess([directHtmlTask, ...pipedTasks, ...invidiousTasks]);
   ytCache.set(cacheKey, { ts: Date.now(), items: result });
   return result;
 }
@@ -780,6 +835,7 @@ export function mapYouTubeToTrack(item: YouTubeItem, source: SourceKind = 'youtu
     artist: cleanArtist,
     album: source === 'spotify' ? 'Dotify / Spotify' : source === 'yandex' ? 'Яндекс Музыка' : source === 'vk' ? 'VK Музыка' : 'YouTube Music',
     cover: item.thumbnail || makeCover(`yt-${item.id}`, item.title, cleanArtist),
+    src: `yt:${item.id}`,
     duration: item.duration,
     genre: badge,
     source,
@@ -893,20 +949,37 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
   }
   const cached = streamUrlCache.get(fullCacheKey);
   if (cached && Date.now() - cached.ts < 20 * 60 * 1000) {
-    return { url: cached.url, duration: track.duration, isPreview: false };
+    return { url: cached.url, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
   }
+
+  let discoveredYt: YouTubeItem | null = null;
+  const findBestYt = async (): Promise<YouTubeItem> => {
+    const items = await searchYouTube(`${query} audio`);
+    if (!items.length) throw new Error('No YT match');
+    const candidates = items.filter((i) => i.duration > 40);
+    const best =
+      track.duration > 40 && candidates.length
+        ? [...candidates].sort(
+            (a, b) => Math.abs(a.duration - track.duration) - Math.abs(b.duration - track.duration),
+          )[0]
+        : candidates[0] || items[0];
+    discoveredYt = best;
+    return best;
+  };
+
+  const ytSearchShared = track.youtubeId ? null : findBestYt();
 
   const tasks: Array<() => Promise<ResolvedStreamResult>> = [];
 
   if (track.youtubeId) {
     tasks.push(async () => {
-      const direct = await resolveYouTubeAudioStream(track.youtubeId!, 3800);
+      const direct = await resolveYouTubeAudioStream(track.youtubeId!, 2200);
       if (!direct) throw new Error('No direct YT');
       return { url: direct, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
     });
   }
 
-  // 1) Прямые полные 320kbps потоки JioSaavn
+  // 1) Мгновенные прямые 320kbps потоки JioSaavn
   tasks.push(async () => {
     const saavn = await searchSaavnFull(query);
     const match =
@@ -916,26 +989,32 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
           s.src &&
           track.title.length >= 3 &&
           s.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
-      ) ||
-      saavn[0];
-    if (!match?.src) throw new Error('No Saavn full match');
+      );
+    if (!match?.src) throw new Error('No Saavn exact match');
     return { url: match.src, duration: match.duration || track.duration, isPreview: false };
   });
 
-  // 2) Полные потоки YouTube Music (Piped + Invidious, через нативный WinHTTP без CORS!)
+  // 2) Прямой аудиопоток YouTube Music (Piped + Invidious) или мгновенный фоновый движок yt:<id>
   tasks.push(async () => {
-    const items = await searchYouTube(`${query} audio`);
-    if (!items.length) throw new Error('No YT match');
-    const candidates = items.filter((i) => i.duration > 45);
-    const best =
-      track.duration > 45 && candidates.length
-        ? [...candidates].sort(
-            (a, b) => Math.abs(a.duration - track.duration) - Math.abs(b.duration - track.duration),
-          )[0]
-        : candidates[0] || items[0];
-    const url = await resolveYouTubeAudioStream(best.id, 3800);
-    if (!url) throw new Error('No YT stream');
-    return { url, youtubeId: best.id, duration: best.duration || track.duration, isPreview: false };
+    const best = track.youtubeId
+      ? { id: track.youtubeId, duration: track.duration }
+      : await (ytSearchShared || findBestYt());
+    const directUrl = await resolveYouTubeAudioStream(best.id, 1800);
+    if (directUrl) {
+      return {
+        url: directUrl,
+        youtubeId: best.id,
+        duration: best.duration || track.duration,
+        isPreview: false,
+      };
+    }
+    // Мгновенный запуск через скрытый фоновый YouTube Audio Engine (100% полный трек, 0 всплывающих окон!)
+    return {
+      url: `yt:${best.id}`,
+      youtubeId: best.id,
+      duration: best.duration || track.duration,
+      isPreview: false,
+    };
   });
 
   // 3) Полные потоки Audius
@@ -967,6 +1046,22 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
     streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: full.url });
     return full;
   } catch {
+    if (track.youtubeId) {
+      const fallbackUrl = `yt:${track.youtubeId}`;
+      streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: fallbackUrl });
+      return { url: fallbackUrl, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
+    }
+    const foundYt = discoveredYt as YouTubeItem | null;
+    if (foundYt && foundYt.id) {
+      const fallbackUrl = `yt:${foundYt.id}`;
+      streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: fallbackUrl });
+      return {
+        url: fallbackUrl,
+        youtubeId: foundYt.id,
+        duration: foundYt.duration || track.duration,
+        isPreview: false,
+      };
+    }
     return null;
   }
 }
@@ -975,31 +1070,50 @@ export async function resolveInstantStream(
   track: Track,
   onFullUpgrade?: (full: ResolvedStreamResult) => void,
 ): Promise<ResolvedStreamResult | null> {
-  // ПРИОРИТЕТ — 100% ПОЛНЫЙ ТРЕК! Не отдаём 30-сек превью вперёд полного потока!
+  // НИКОГДА не возвращаем 30-секундные обрезки!
+  // Если у трека уже есть youtubeId — мгновенно включаем полный трек через yt:<id> (0 мс ожидания!),
+  // а если в фоне найдётся прямой 320kbps аудиопоток — тихо подменяем или кэшируем.
+  if (track.youtubeId && (!track.src || track.src.startsWith('yt:'))) {
+    const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
+    const ytCached = streamUrlCache.get(track.youtubeId) || streamUrlCache.get(`full:${query.toLowerCase()}`);
+    if (ytCached && Date.now() - ytCached.ts < 20 * 60 * 1000) {
+      return {
+        url: ytCached.url,
+        youtubeId: track.youtubeId,
+        duration: track.duration,
+        isPreview: false,
+      };
+    }
+    if (onFullUpgrade) {
+      void resolveYouTubeAudioStream(track.youtubeId, 2500)
+        .then((direct) => {
+          if (direct) {
+            onFullUpgrade({
+              url: direct,
+              youtubeId: track.youtubeId,
+              duration: track.duration,
+              isPreview: false,
+            });
+          }
+        })
+        .catch(() => {});
+    }
+    return {
+      url: `yt:${track.youtubeId}`,
+      youtubeId: track.youtubeId,
+      duration: track.duration,
+      isPreview: false,
+    };
+  }
+
   const full = await resolveFullStreamForTrack(track);
   if (full?.url) {
     onFullUpgrade?.(full);
     return full;
   }
-
-  // Только если ни один из 17 полных серверов вообще не нашёл этот редкий трек — крайний резерв
-  const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
-  try {
-    return await raceFirstSuccess<ResolvedStreamResult>([
-      async () => {
-        const itRu = await searchITunes(query, undefined, 'RU', true);
-        if (!itRu[0]?.src) throw new Error('No iTunes RU');
-        return { url: itRu[0].src, duration: itRu[0].duration || track.duration, isPreview: true };
-      },
-      async () => {
-        const dz = await searchDeezer(query, undefined, true);
-        if (!dz[0]?.src) throw new Error('No Deezer');
-        return { url: dz[0].src, duration: dz[0].duration || track.duration, isPreview: true };
-      },
-    ]);
-  } catch {
-    return track.src ? { url: track.src, duration: track.duration, isPreview: track.preview } : null;
-  }
+  return track.src && !track.preview
+    ? { url: track.src, duration: track.duration, isPreview: false }
+    : null;
 }
 
 /**
@@ -1007,13 +1121,14 @@ export async function resolveInstantStream(
  * чтобы при клике ПОЛНЫЙ трек включался мгновенно за 0 мс!
  */
 export function prefetchTrackStream(track: Track): void {
-  if (!track || (track.src && !track.preview)) return;
+  if (!track) return;
+  if (track.src && !track.preview && !track.src.startsWith('yt:')) return;
   void resolveFullStreamForTrack(track).catch(() => {});
 }
 
-export function warmTopTracks(tracks: Track[], count = 6): void {
+export function warmTopTracks(tracks: Track[], count = 8): void {
   for (const t of tracks.slice(0, count)) {
-    if (!t.src || t.preview) {
+    if (!t.src || t.preview || t.src.startsWith('yt:')) {
       void resolveFullStreamForTrack(t).catch(() => {});
     }
   }
@@ -1119,7 +1234,7 @@ export async function searchYandexMusic(
         const ytMatch = ytList[idx];
         return {
           ...track,
-          src: svMatch?.src,
+          src: svMatch?.src || (ytMatch?.id ? `yt:${ytMatch.id}` : undefined),
           preview: false,
           youtubeId: ytMatch?.id,
           duration: track.duration || svMatch?.duration || ytMatch?.duration || 0,
@@ -1452,9 +1567,32 @@ export async function searchAllFast(
 ): Promise<Track[]> {
   const q = stripServiceAliases(rawQuery).trim();
   if (!q) {
-    const chart = await deezerChart(signal);
-    onPartial(chart);
-    return chart;
+    let svChart: Track[] = [];
+    let ytChart: Track[] = [];
+    let dzChart: Track[] = [];
+    const emitChart = () => {
+      if (signal?.aborted) return [];
+      const merged = deduplicateTracks([svChart, ytChart, dzChart]);
+      if (merged.length) onPartial(merged);
+      return merged;
+    };
+    await Promise.allSettled([
+      searchSaavnFull('top global hits', signal, 'spotify').then((res) => {
+        svChart = res;
+        emitChart();
+      }),
+      searchYouTube('popular music hits', signal).then((res) => {
+        ytChart = res.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+        emitChart();
+      }),
+      deezerChart(signal).then((res) => {
+        dzChart = res;
+        emitChart();
+      }),
+    ]);
+    const finalChart = emitChart();
+    warmTopTracks(finalChart, 10);
+    return finalChart;
   }
 
   const cacheKey = `all:${q.toLowerCase()}`;

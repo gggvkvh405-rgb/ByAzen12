@@ -46,6 +46,7 @@ import {
   toggleAppFullscreen,
 } from './lib/downloads';
 import { getOfflineTrackUrl } from './lib/synth';
+import { ytAudioEngine } from './lib/ytAudioEngine';
 import {
   deezerChart,
   detectSearchIntent,
@@ -58,6 +59,7 @@ import {
   searchSpotifyPlayable,
   searchVkCatalogPlayable,
   searchYandexMusic,
+  searchYouTube,
   searchYouTubeTracks,
 } from './lib/sources';
 import {
@@ -127,7 +129,16 @@ export default function App() {
 
   const [favorites, setFavorites] = useState<Track[]>(() => {
     try {
-      return JSON.parse(localStorage.getItem('byazen.favorites') || '[]') as Track[];
+      const saved = JSON.parse(localStorage.getItem('byazen.favorites') || '[]') as Track[];
+      return saved.map((t) =>
+        t.preview || (t.src && /mzstatic\.com|dzcdn\.net/i.test(t.src))
+          ? {
+              ...t,
+              src: t.youtubeId ? `yt:${t.youtubeId}` : undefined,
+              preview: false,
+            }
+          : t,
+      );
     } catch {
       return [];
     }
@@ -198,40 +209,58 @@ export default function App() {
     [],
   );
 
-  // Безопасно обновляем поток на полный ТОЛЬКО когда трек не играет (или в очереди), чтобы не обрывать уже звучащую песню!
+  const isYtTrack = Boolean(current?.src?.startsWith('yt:'));
+
+  // Заранее прогреваем скрытый фоновый аудио-движок YouTube IFrame API при старте плеера,
+  // чтобы при клике на любой трек музыка включалась МГНОВЕННО (за 0 мс ожидания)!
+  useEffect(() => {
+    ytAudioEngine.warmup();
+  }, []);
+
+  // Безопасно обновляем поток на прямой 320kbps ТОЛЬКО когда трек не играет, чтобы не рвать уже звучащую песню!
   const upgradeStreamQuietly = useCallback(
     (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
       const audio = audioRef.current;
-      const playingThisRightNow =
-        current?.id === trackId && audio && !audio.paused && audio.currentTime > 0.4;
-      if (playingThisRightNow) {
-        // Не рвём звук посреди песни: сохраняем полный URL и переключим на него по завершении превью или при повторе
+      const playingHtmlAudio =
+        current?.id === trackId && audio && !audio.paused && audio.currentTime > 0.3;
+      const playingYtAudio =
+        current?.id === trackId && current?.src?.startsWith('yt:') && isPlaying;
+      if (playingHtmlAudio || playingYtAudio) {
         pendingFullUpgradeRef.current = { trackId, url, duration: fullDuration, youtubeId: ytId };
         return;
       }
       patchTrackStream(trackId, url, fullDuration, ytId, false);
     },
-    [current?.id, patchTrackStream],
+    [current?.id, current?.src, isPlaying, patchTrackStream],
   );
 
   const playTrack = useCallback(
     (track: Track, list: Track[]) => {
-      if (current?.id === track.id && queue === list && track.src) {
+      if (current?.id === track.id && queue === list && (track.src || track.youtubeId)) {
         setIsPlaying((p) => !p);
         return;
       }
 
-      // Если у трека уже есть аудиопоток — включаем МГНОВЕННО за 0 мс!
-      if (track.src) {
-        setQueue(list);
-        const nextIndex = list.findIndex((t) => t.id === track.id);
+      // 1) Если у трека уже есть полный поток ИЛИ youtubeId — включаем МГНОВЕННО за 0 мс без ожидания!
+      const instantSrc = !track.preview && track.src ? track.src : track.youtubeId ? `yt:${track.youtubeId}` : '';
+      if (instantSrc) {
+        const readyTrack: Track =
+          track.src === instantSrc ? track : { ...track, src: instantSrc, preview: false };
+        const updatedList =
+          track.src === instantSrc ? list : list.map((t) => (t.id === track.id ? readyTrack : t));
+        if (track.src !== instantSrc) {
+          patchTrackStream(track.id, instantSrc, track.duration, track.youtubeId, false);
+        }
+        setQueue(updatedList);
+        const nextIndex = updatedList.findIndex((t) => t.id === track.id);
         setIndex(nextIndex >= 0 ? nextIndex : 0);
         setCurrentTime(0);
+        if (readyTrack.duration > 0) setDuration(readyTrack.duration);
         setIsPlaying(true);
 
-        if (track.preview && (track.streamQuery || track.youtubeId)) {
-          void resolveFullStreamForTrack(track).then((resolved) => {
-            if (resolved?.url && resolved.url !== track.src) {
+        if (instantSrc.startsWith('yt:')) {
+          void resolveFullStreamForTrack(readyTrack).then((resolved) => {
+            if (resolved?.url && !resolved.url.startsWith('yt:')) {
               upgradeStreamQuietly(track.id, resolved.url, resolved.duration, resolved.youtubeId);
             }
           });
@@ -239,10 +268,10 @@ export default function App() {
         return;
       }
 
-      // Мгновенная гонка ВСЕХ источников одновременно (~150-350 мс вместо 6 секунд ожидания медленных узлов!)
+      // 2) Иначе гонка полных потоков (Saavn 320k + YouTube Audio Engine + Piped + Invidious + Audius)
       setResolvingTrackId(track.id);
       void resolveInstantStream(track, (full) => {
-        if (full.url) {
+        if (full.url && !full.url.startsWith('yt:')) {
           upgradeStreamQuietly(track.id, full.url, full.duration, full.youtubeId);
         }
       }).then((resolved) => {
@@ -251,22 +280,17 @@ export default function App() {
           const readyTrack: Track = {
             ...track,
             src: resolved.url,
-            preview: Boolean(resolved.isPreview),
+            preview: false,
             duration: resolved.duration || track.duration,
             youtubeId: resolved.youtubeId || track.youtubeId,
           };
           const updatedList = list.map((t) => (t.id === track.id ? readyTrack : t));
-          patchTrackStream(
-            track.id,
-            resolved.url,
-            resolved.duration,
-            resolved.youtubeId,
-            Boolean(resolved.isPreview),
-          );
+          patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId, false);
           setQueue(updatedList);
           const nextIndex = updatedList.findIndex((t) => t.id === track.id);
           setIndex(nextIndex >= 0 ? nextIndex : 0);
           setCurrentTime(0);
+          if (readyTrack.duration > 0) setDuration(readyTrack.duration);
           setIsPlaying(true);
           return;
         }
@@ -278,17 +302,25 @@ export default function App() {
   );
 
   const togglePlay = useCallback(() => {
-    if (!current?.src) return;
+    if (!current?.src && !current?.youtubeId) return;
     setIsPlaying((p) => !p);
-  }, [current?.src]);
+  }, [current?.src, current?.youtubeId]);
 
   const next = useCallback(
     (auto = false) => {
       if (!queue.length) return;
-      if (auto && repeat === 'one' && audioRef.current) {
-        audioRef.current.currentTime = 0;
-        void audioRef.current.play();
-        return;
+      if (auto && repeat === 'one') {
+        if (current?.src?.startsWith('yt:')) {
+          ytAudioEngine.seekTo(0);
+          ytAudioEngine.play();
+          setCurrentTime(0);
+          return;
+        }
+        if (audioRef.current) {
+          audioRef.current.currentTime = 0;
+          void audioRef.current.play();
+          return;
+        }
       }
       if (shuffle && queue.length > 1) {
         let nextIndex = Math.floor(Math.random() * (queue.length - 1));
@@ -311,11 +343,17 @@ export default function App() {
         setCurrentTime(0);
       }
     },
-    [index, queue.length, repeat, shuffle],
+    [current?.src, index, queue.length, repeat, shuffle],
   );
 
   const prev = useCallback(() => {
-    if (audioRef.current && audioRef.current.currentTime > 3) {
+    if (current?.src?.startsWith('yt:')) {
+      if (ytAudioEngine.getCurrentTime() > 3) {
+        ytAudioEngine.seekTo(0);
+        setCurrentTime(0);
+        return;
+      }
+    } else if (audioRef.current && audioRef.current.currentTime > 3) {
       audioRef.current.currentTime = 0;
       setCurrentTime(0);
       return;
@@ -323,18 +361,26 @@ export default function App() {
     setIndex((i) => (i > 0 ? i - 1 : 0));
     setCurrentTime(0);
     setIsPlaying(true);
-  }, []);
+  }, [current?.src]);
 
   const seek = useCallback(
     (ratio: number) => {
+      const clamped = Math.max(0, Math.min(0.999, ratio));
+      if (current?.src?.startsWith('yt:')) {
+        const total = ytAudioEngine.getDuration() || duration || current?.duration || 0;
+        if (!Number.isFinite(total) || total <= 0) return;
+        const targetSec = clamped * total;
+        ytAudioEngine.seekTo(targetSec);
+        setCurrentTime(targetSec);
+        return;
+      }
       const audio = audioRef.current;
       const total = audio?.duration || duration;
       if (!audio || !Number.isFinite(total) || total <= 0) return;
-      const clamped = Math.max(0, Math.min(0.999, ratio));
       audio.currentTime = clamped * total;
       setCurrentTime(audio.currentTime);
     },
-    [duration],
+    [current?.duration, current?.src, duration],
   );
 
   const cycleRepeat = useCallback(() => {
@@ -346,14 +392,56 @@ export default function App() {
     setMuted(value === 0);
   }, []);
 
+  // Связываем колбэки невидимого фонового движка YouTube с состоянием плеера
+  useEffect(() => {
+    ytAudioEngine.setCallbacks({
+      onTimeUpdate: (cur, dur) => {
+        if (current?.src?.startsWith('yt:')) {
+          setCurrentTime(cur);
+          if (dur > 0) setDuration(dur);
+        }
+      },
+      onDurationChange: (dur) => {
+        if (current?.src?.startsWith('yt:') && dur > 0) {
+          setDuration(dur);
+        }
+      },
+      onEnded: () => {
+        if (current?.src?.startsWith('yt:')) {
+          next(true);
+        }
+      },
+      onError: () => {
+        if (!current?.src?.startsWith('yt:')) return;
+        const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
+        void searchYouTube(`${query} audio lyric`)
+          .then((alts) => {
+            const currentVid = current.src?.slice(3);
+            const alt = alts.find((a) => a.id && a.id !== currentVid && a.duration > 35);
+            if (alt) {
+              patchTrackStream(current.id, `yt:${alt.id}`, alt.duration || current.duration, alt.id, false);
+              setIsPlaying(true);
+            } else {
+              setIsPlaying(false);
+              flash('Эта запись защищена правообладателем — выберите соседнюю версию трека.');
+            }
+          })
+          .catch(() => {
+            setIsPlaying(false);
+          });
+      },
+    });
+  }, [current, flash, next, patchTrackStream]);
+
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !current) return;
     if (!current.src) {
+      ytAudioEngine.pause();
       if (isPlaying && resolvingTrackId !== current.id) {
         setResolvingTrackId(current.id);
         void resolveInstantStream(current, (full) => {
-          if (full.url) {
+          if (full.url && !full.url.startsWith('yt:')) {
             upgradeStreamQuietly(current.id, full.url, full.duration, full.youtubeId);
           }
         }).then((resolved) => {
@@ -364,8 +452,9 @@ export default function App() {
               resolved.url,
               resolved.duration,
               resolved.youtubeId,
-              Boolean(resolved.isPreview),
+              false,
             );
+            if (resolved.duration && resolved.duration > 0) setDuration(resolved.duration);
             setIsPlaying(true);
           } else {
             setIsPlaying(false);
@@ -374,6 +463,24 @@ export default function App() {
       }
       return;
     }
+
+    // Ветка 1: полный трек через невидимый фоновый движок YouTube (`yt:<videoId>`)
+    if (current.src.startsWith('yt:')) {
+      if (!audio.paused) audio.pause();
+      audio.removeAttribute('src');
+      const videoId = current.src.slice(3);
+      if (current.duration > 0) setDuration((d) => (d > 0 ? d : current.duration));
+      void ytAudioEngine.loadAndPlay(videoId, isPlaying).catch(() => {
+        if (isPlaying) {
+          setIsPlaying(false);
+          flash('Не удалось запустить фоновый поток YouTube. Выберите соседний трек.');
+        }
+      });
+      return;
+    }
+
+    // Ветка 2: прямой студийный поток (Saavn 320kbps, Piped/Invidious audio, Audius, локальный файл или синтезатор)
+    ytAudioEngine.stop();
     const resolvedSrc = current.src.startsWith('synth:')
       ? getOfflineTrackUrl(current.src.slice(6))
       : current.synthId && current.source === 'local'
@@ -385,22 +492,27 @@ export default function App() {
     }
     if (isPlaying) {
       void audio.play().catch(() => {
+        // Если прямой поток заблокирован CORS в браузере и есть youtubeId — мгновенно переключаем на фоновый движок!
+        if (current.youtubeId) {
+          patchTrackStream(current.id, `yt:${current.youtubeId}`, current.duration, current.youtubeId, false);
+          return;
+        }
         setIsPlaying(false);
         flash('Нажмите кнопку Play ещё раз или выберите другой трек.');
       });
     } else {
       audio.pause();
     }
-    },
-    [current, isPlaying, flash, patchTrackStream, resolvingTrackId, upgradeStreamQuietly],
-  );
+  }, [current, isPlaying, flash, patchTrackStream, resolvingTrackId, upgradeStreamQuietly]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = muted ? 0 : volume;
+    ytAudioEngine.setVolume(volume, muted);
   }, [volume, muted]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.playbackRate = rate;
+    ytAudioEngine.setRate(rate);
   }, [rate]);
 
   useEffect(() => {
@@ -444,10 +556,18 @@ export default function App() {
         togglePlay();
       } else if (event.code === 'ArrowRight') {
         event.preventDefault();
-        if (audioRef.current) seek((audioRef.current.currentTime + 5) / (audioRef.current.duration || 1));
+        const total = isYtTrack
+          ? ytAudioEngine.getDuration() || duration || current?.duration || 1
+          : audioRef.current?.duration || duration || 1;
+        const cur = isYtTrack ? ytAudioEngine.getCurrentTime() : audioRef.current?.currentTime || 0;
+        seek((cur + 5) / total);
       } else if (event.code === 'ArrowLeft') {
         event.preventDefault();
-        if (audioRef.current) seek((audioRef.current.currentTime - 5) / (audioRef.current.duration || 1));
+        const total = isYtTrack
+          ? ytAudioEngine.getDuration() || duration || current?.duration || 1
+          : audioRef.current?.duration || duration || 1;
+        const cur = isYtTrack ? ytAudioEngine.getCurrentTime() : audioRef.current?.currentTime || 0;
+        seek((cur - 5) / total);
       } else if (event.code === 'ArrowUp') {
         event.preventDefault();
         changeVolume(Math.min(1, (muted ? 0 : volume) + 0.05));
@@ -462,7 +582,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [changeVolume, muted, next, prev, seek, togglePlay, volume]);
+  }, [changeVolume, current?.duration, duration, isYtTrack, muted, next, prev, seek, togglePlay, volume]);
 
   /* --------------------------- файлы --------------------------- */
 
@@ -551,7 +671,7 @@ export default function App() {
   /* --------------------------- онлайн --------------------------- */
 
   const loadOnline = useCallback(
-    async (source: OnlineSource, rawQuery: string) => {
+    async (source: OnlineSource, rawQuery: string, autoPlayFirst = false) => {
       searchAbortRef.current?.abort();
       const controller = new AbortController();
       searchAbortRef.current = controller;
@@ -567,10 +687,21 @@ export default function App() {
       setOnlineLoading(true);
       setOnlineError('');
 
+      let autoStarted = false;
+      const triggerAutoPlayIfNeeded = (list: Track[]) => {
+        if (!autoPlayFirst || autoStarted || !list.length) return;
+        const instantCandidate = list.find((t) => Boolean(t.src || t.youtubeId)) || list[0];
+        if (instantCandidate) {
+          autoStarted = true;
+          playTrack(instantCandidate, list);
+        }
+      };
+
       const onStreamUpdate = (partial: Track[]) => {
         if (controller.signal.aborted) return;
         setOnlineTracks(partial);
         setOnlineLoading(false);
+        triggerAutoPlayIfNeeded(partial);
       };
 
       try {
@@ -578,26 +709,31 @@ export default function App() {
           const finalList = await searchAllFast(query, onStreamUpdate, controller.signal);
           if (controller.signal.aborted) return;
           setOnlineTracks(finalList);
+          triggerAutoPlayIfNeeded(finalList);
           if (!finalList.length) setOnlineError('Ничего не найдено. Измените запрос.');
         } else if (effectiveSource === 'spotify') {
           const list = await searchSpotifyPlayable(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
+          triggerAutoPlayIfNeeded(list);
           if (!list.length) setOnlineError('Dotify / Spotify ничего не нашёл по этому запросу.');
         } else if (effectiveSource === 'yandex') {
           const list = await searchYandexMusic(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
+          triggerAutoPlayIfNeeded(list);
           if (!list.length) setOnlineError('Яндекс Музыка ничего не вернула. Попробуйте другой запрос.');
         } else if (effectiveSource === 'vk_catalog') {
           const list = await searchVkCatalogPlayable(query, controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
+          triggerAutoPlayIfNeeded(list);
           if (!list.length) setOnlineError('Открытый каталог VK ничего не нашёл.');
         } else if (effectiveSource === 'youtube') {
           const tracksList = await searchYouTubeTracks(query || 'phonk', controller.signal, onStreamUpdate);
           if (controller.signal.aborted) return;
           setOnlineTracks(tracksList);
+          triggerAutoPlayIfNeeded(tracksList);
           if (!tracksList.length) setOnlineError('YouTube Music ничего не вернул. Попробуйте другой запрос.');
         } else {
           let list: Track[] = [];
@@ -612,6 +748,7 @@ export default function App() {
           }
           if (controller.signal.aborted) return;
           setOnlineTracks(list);
+          triggerAutoPlayIfNeeded(list);
           if (!list.length) setOnlineError('Ничего не найдено. Измените запрос.');
         }
       } catch {
@@ -624,7 +761,7 @@ export default function App() {
         }
       }
     },
-    [],
+    [playTrack],
   );
 
   const selectOnlineSource = useCallback(
@@ -834,26 +971,23 @@ export default function App() {
         onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)}
         onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)}
         onEnded={() => {
-          // Если пока играл мгновенный старт (превью), в фоне уже догрузился полный поток этого же трека —
-          // плавно продолжаем полный трек с 30-й секунды без единого клика!
-          const pending = pendingFullUpgradeRef.current;
-          if (pending && current && pending.trackId === current.id) {
-            pendingFullUpgradeRef.current = null;
-            const resumeFrom = audioRef.current?.currentTime || 29;
-            patchTrackStream(current.id, pending.url, pending.duration, pending.youtubeId, false);
-            window.setTimeout(() => {
-              if (audioRef.current) {
-                audioRef.current.currentTime = resumeFrom;
-                void audioRef.current.play().catch(() => {});
-              }
-            }, 60);
-            return;
-          }
+          if (current?.src?.startsWith('yt:')) return;
           next(true);
         }}
         onError={() => {
-          if (!current?.src) return;
+          if (!current?.src || current.src.startsWith('yt:')) return;
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
+            if (current.youtubeId) {
+              patchTrackStream(
+                current.id,
+                `yt:${current.youtubeId}`,
+                current.duration,
+                current.youtubeId,
+                false,
+              );
+              setIsPlaying(true);
+              return;
+            }
             void resolveInstantStream({ ...current, src: undefined }).then((backup) => {
               if (backup?.url && backup.url !== current.src) {
                 patchTrackStream(
@@ -861,7 +995,7 @@ export default function App() {
                   backup.url,
                   backup.duration,
                   backup.youtubeId,
-                  Boolean(backup.isPreview),
+                  false,
                 );
                 setIsPlaying(true);
               } else {
@@ -1028,7 +1162,7 @@ export default function App() {
                     onSubmit={(event) => {
                       event.preventDefault();
                       setView('online');
-                      void loadOnline('all', onlineQuery);
+                      void loadOnline('all', onlineQuery, true);
                     }}
                   >
                     <div className="relative flex-1">
@@ -1287,7 +1421,7 @@ export default function App() {
                 onSubmit={(event) => {
                   event.preventDefault();
                   if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
-                  void loadOnline(onlineSource, onlineQuery);
+                  void loadOnline(onlineSource, onlineQuery, true);
                 }}
               >
                 <div className="relative flex-1">
