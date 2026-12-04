@@ -28,6 +28,7 @@ function hitmoAudioProxy(): Plugin {
         res.end('host not allowed');
         return;
       }
+      const rangeHeader = (req.headers.range as string | undefined)?.trim();
       const upstream = await fetch(parsed.toString(), {
         headers: {
           Referer: `${parsed.protocol}//${parsed.host}/`,
@@ -35,6 +36,7 @@ function hitmoAudioProxy(): Plugin {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           Accept: 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8',
+          ...(rangeHeader ? { Range: rangeHeader } : {}),
         },
         redirect: 'follow',
       });
@@ -43,6 +45,11 @@ function hitmoAudioProxy(): Plugin {
       if (ct) res.setHeader('content-type', ct);
       const cl = upstream.headers.get('content-length');
       if (cl) res.setHeader('content-length', cl);
+      const cr = upstream.headers.get('content-range');
+      if (cr) res.setHeader('content-range', cr);
+      const ar = upstream.headers.get('accept-ranges');
+      if (ar) res.setHeader('accept-ranges', ar);
+      else res.setHeader('accept-ranges', 'bytes');
       res.setHeader('cache-control', 'no-store');
       res.setHeader('access-control-allow-origin', '*');
       if (!upstream.body) {

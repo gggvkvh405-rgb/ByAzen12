@@ -9,6 +9,8 @@
 #include <winhttp.h>
 
 #include <atomic>
+#include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -41,6 +43,9 @@ static const GUID IID_ByAzenWebResourceHandler = {
 
 static const GUID IID_ByAzenAccelKeyHandler = {
     0xb29c7e28, 0xfa79, 0x41a8, {0x8e, 0x44, 0x65, 0x81, 0x1c, 0x76, 0xdc, 0xb2}};
+
+static const GUID IID_ByAzenAudioStreamHandler = {
+    0x91b3a2f0, 0x6b3c, 0x4d18, {0xa4, 0x5e, 0x9c, 0x2d, 0x17, 0x8f, 0x40, 0x6d}};
 
 static const GUID IID_ByAzenFullScreenHandler = {
     0xe45d98b1, 0xafef, 0x45be, {0x8b, 0xaf, 0x6c, 0x77, 0x28, 0x86, 0x7f, 0x73}};
@@ -295,27 +300,6 @@ static bool write_user_saved_file(const wchar_t *path, const unsigned char *data
   return ok && written == size;
 }
 
-// Базовый base64 для нативного аудио-моста (MP3 → base64 → blob URL в <audio>)
-static const char kBase64Alphabet[] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static std::string base64_encode(const unsigned char *data, size_t size) {
-  std::string out;
-  out.reserve(((size + 2) / 3) * 4);
-  for (size_t i = 0; i < size; i += 3) {
-    unsigned int octetA = data[i];
-    unsigned int octetB = (i + 1 < size) ? data[i + 1] : 0;
-    unsigned int octetC = (i + 2 < size) ? data[i + 2] : 0;
-    unsigned int triple = (octetA << 16) | (octetB << 8) | octetC;
-    out.push_back(kBase64Alphabet[(triple >> 18) & 0x3F]);
-    out.push_back(kBase64Alphabet[(triple >> 12) & 0x3F]);
-    out.push_back((i + 1 < size) ? kBase64Alphabet[(triple >> 6) & 0x3F] : '=');
-    out.push_back((i + 2 < size) ? kBase64Alphabet[triple & 0x3F] : '=');
-  }
-  return out;
-}
-
-// Отдельная сессия для аудио: сырые байты (без gzip), длинный таймаут приёма
 static HINTERNET get_audio_winhttp_session() {
   static HINTERNET s_session = []() {
     HINTERNET h = WinHttpOpen(
@@ -339,6 +323,311 @@ static HINTERNET get_audio_winhttp_session() {
 
 // Скачивает полное тело файла (до 24 МБ) с Referer — для промежуточных ссылок Hitmo,
 // которые без Referer отдают HTML-страницу песни вместо MP3.
+
+// Результат нативного аудио-запроса с опциональным Range-заголовком
+struct AudioFetchResult {
+  bool ok = false;
+  DWORD status = 0;
+  std::string contentType;
+  std::string contentRange;
+  std::string acceptRanges;
+  std::string contentLength;
+  std::string body;  // сырые байты
+};
+
+// Скачивает файл (или его диапазон) с Referer — MT-безопасно: дергается WebResourceRequested-хендлером.
+static AudioFetchResult winhttp_fetch_audio(
+    const std::string &urlStr,
+    const std::string &refererStr,
+    const std::string &rangeStr) {
+  AudioFetchResult result;
+  std::wstring wurl = webview::detail::widen_string(urlStr);
+  URL_COMPONENTS uc = {};
+  uc.dwStructSize = sizeof(uc);
+  wchar_t hostBuf[256] = {};
+  wchar_t pathBuf[2048] = {};
+  wchar_t extraBuf[4096] = {};
+  uc.lpszHostName = hostBuf;
+  uc.dwHostNameLength = 255;
+  uc.lpszUrlPath = pathBuf;
+  uc.dwUrlPathLength = 2047;
+  uc.lpszExtraInfo = extraBuf;
+  uc.dwExtraInfoLength = 4095;
+  if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return result;
+
+  std::wstring fullPath = std::wstring(pathBuf) + std::wstring(extraBuf);
+  if (fullPath.empty()) fullPath = L"/";
+
+  HINTERNET session = get_audio_winhttp_session();
+  if (!session) return result;
+
+  HINTERNET connect = WinHttpConnect(session, hostBuf, uc.nPort, 0);
+  if (!connect) return result;
+
+  DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+  HINTERNET req = WinHttpOpenRequest(
+      connect, L"GET", fullPath.c_str(), nullptr,
+      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!req) {
+    WinHttpCloseHandle(connect);
+    return result;
+  }
+  DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+  std::wstring headers =
+      L"Accept: audio/mpeg,audio/*;q=0.9,*/*;q=0.8\r\n"
+      L"Accept-Encoding: identity\r\n"
+      L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8\r\n";
+  if (!refererStr.empty()) {
+    headers += L"Referer: " + webview::detail::widen_string(refererStr) + L"\r\n";
+  }
+  if (!rangeStr.empty()) {
+    headers += L"Range: " + webview::detail::widen_string(rangeStr) + L"\r\n";
+  }
+
+  BOOL sent = WinHttpSendRequest(req, headers.c_str(), static_cast<DWORD>(-1L),
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+  if (sent && WinHttpReceiveResponse(req, nullptr)) {
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    result.status = statusCode;
+
+    wchar_t rawHeaders[8192] = {};
+    DWORD rawSize = sizeof(rawHeaders);
+    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
+                            rawHeaders, &rawSize, WINHTTP_NO_HEADER_INDEX)) {
+      std::wstring raw(rawHeaders);
+      // Разбор «Name: value\r\n» без учёта регистра
+      size_t pos = 0;
+      while (pos < raw.size()) {
+        size_t eol = raw.find(L"\r\n", pos);
+        if (eol == std::wstring::npos) eol = raw.size();
+        std::wstring line = raw.substr(pos, eol - pos);
+        pos = eol + 2;
+        size_t colon = line.find(L':');
+        if (colon == std::wstring::npos) continue;
+        std::wstring name = line.substr(0, colon);
+        std::wstring value = line.substr(colon + 1);
+        while (!value.empty() && (value.front() == L' ' || value.front() == L'\t')) value.erase(value.begin());
+        for (auto &ch : name) ch = static_cast<wchar_t>(towlower(static_cast<wint_t>(ch)));
+        std::string narrowValue = webview::detail::narrow_string(value);
+        if (name == L"content-type") result.contentType = narrowValue;
+        else if (name == L"content-range") result.contentRange = narrowValue;
+        else if (name == L"accept-ranges") result.acceptRanges = narrowValue;
+        else if (name == L"content-length") result.contentLength = narrowValue;
+      }
+    }
+
+    if (statusCode >= 200 && statusCode < 400) {
+      const size_t kMaxBytes = 24u * 1024u * 1024u;
+      DWORD avail = 0;
+      while (WinHttpQueryDataAvailable(req, &avail) && avail > 0 && result.body.size() < kMaxBytes) {
+        size_t cur = result.body.size();
+        result.body.resize(cur + avail);
+        DWORD readBytes = 0;
+        if (WinHttpReadData(req, &result.body[cur], avail, &readBytes)) {
+          result.body.resize(cur + readBytes);
+        } else {
+          result.body.resize(cur);
+          break;
+        }
+      }
+    }
+    // HTML-страница вместо аудио => считаем запрос неуспешным (никогда не отдаём HTML в <audio>)
+    std::string ctLower = result.contentType;
+    for (auto &ch : ctLower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    bool isHtml = ctLower.find("text/html") != std::string::npos;
+    bool looksHtml = !result.body.empty() && result.body.compare(0, 1, "<") == 0;
+    result.ok = !result.body.empty() && !isHtml && !looksHtml && statusCode >= 200 && statusCode < 400;
+  }
+
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(connect);
+  return result;
+}
+
+// base64url → исходная строка (для /stream/ ссылок). Принимает и стандартный алфавит.
+static std::string decode_base64url(const std::wstring &input) {
+  std::string text = webview::detail::narrow_string(input);
+  static const std::array<int8_t, 256> lut = [] {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    for (int i = 0; i < 26; i += 1) {
+      t['A' + i] = static_cast<int8_t>(i);
+      t['a' + i] = static_cast<int8_t>(26 + i);
+    }
+    for (int i = 0; i < 10; i += 1) t['0' + i] = static_cast<int8_t>(52 + i);
+    t['+'] = 62;
+    t['-'] = 62;
+    t['/'] = 63;
+    t['_'] = 63;
+    return t;
+  }();
+  std::string out;
+  out.reserve((text.size() * 3) / 4);
+  int val = 0;
+  int valb = -8;
+  for (unsigned char c : text) {
+    int d = lut[c];
+    if (d == -1) continue;  // пропускаем '=' и посторонние символы
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
+// Потоковый аудио-мост: <audio src="https://byazen.app/stream/<base64url(url)>">
+// Отдаёт MP3 байт-в-байт (200/206) скачиванием через WinHTTP с Referer зеркала Hitmo.
+// HTML-ответы никогда не проксируются как аудио — вместо <audio> навечно на 0
+// плеер получает 404 и штатно переключается на другой источник.
+class AudioStreamHandler : public ICoreWebView2WebResourceRequestedEventHandler {
+public:
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = --m_refs;
+    if (r == 0) delete this;
+    return r;
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ByAzenAudioStreamHandler)) {
+      *ppv = static_cast<ICoreWebView2WebResourceRequestedEventHandler *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  static HRESULT Respond(ICoreWebView2Environment *env, ICoreWebView2WebResourceRequestedEventArgs *args,
+                         int statusCode, const wchar_t *reason, const std::string &contentType,
+                         const std::vector<unsigned char> &body, const std::string &contentRange) {
+    if (!env || !args) return E_POINTER;
+    IStream *stream = SHCreateMemStream(body.empty() ? nullptr : body.data(), static_cast<UINT>(body.size()));
+    if (!stream) return E_FAIL;
+    std::wstring headers = L"Content-Type: " + webview::detail::widen_string(contentType) +
+                           L"\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\n";
+    if (!contentRange.empty()) {
+      headers += L"Content-Range: " + webview::detail::widen_string(contentRange) + L"\r\n";
+    }
+    ICoreWebView2WebResourceResponse *response = nullptr;
+    HRESULT hr = env->CreateWebResourceResponse(stream, statusCode, reason, headers.c_str(), &response);
+    stream->Release();
+    if (SUCCEEDED(hr) && response) {
+      hr = args->put_Response(response);
+      response->Release();
+    }
+    return hr;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(
+      ICoreWebView2 * /*sender*/,
+      ICoreWebView2WebResourceRequestedEventArgs *args) override {
+    if (!args || !m_env) return S_OK;
+
+    ICoreWebView2WebResourceRequest *request = nullptr;
+    std::wstring uri;
+    if (SUCCEEDED(args->get_Request(&request)) && request) {
+      LPWSTR rawUri = nullptr;
+      if (SUCCEEDED(request->get_Uri(&rawUri)) && rawUri) {
+        uri = rawUri;
+        CoTaskMemFree(rawUri);
+      }
+      request->Release();
+    }
+
+    const std::wstring marker = L"/stream/";
+    size_t markerPos = uri.find(marker);
+    std::string target;
+    if (markerPos != std::wstring::npos) {
+      target = decode_base64url(uri.substr(markerPos + marker.size()));
+    }
+
+    if (target.rfind("https://", 0) != 0) {
+      std::vector<unsigned char> empty;
+      Respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", empty, "");
+      return S_OK;
+    }
+
+    // Referer зеркала Hitmo (или хоста самого CDN) — обязателен для /get/... ссылок
+    std::string referer;
+    size_t schemeEnd = target.find("://");
+    size_t pathStart = target.find('/', schemeEnd == std::string::npos ? 0 : schemeEnd + 3);
+    referer = (pathStart == std::string::npos ? target + "/" : target.substr(0, pathStart) + "/");
+
+    // Пробрасываем Range, если плеер его прислал (перемотка и частичная буферизация)
+    std::string rangeHeader;
+    ICoreWebView2WebResourceRequest *requestForHeaders = nullptr;
+    if (SUCCEEDED(args->get_Request(&requestForHeaders)) && requestForHeaders) {
+      ICoreWebView2HttpRequestHeaders *headers = nullptr;
+      if (SUCCEEDED(requestForHeaders->get_Headers(&headers)) && headers) {
+        LPWSTR value = nullptr;
+        if (SUCCEEDED(headers->GetHeader(L"Range", &value)) && value) {
+          rangeHeader = webview::detail::narrow_string(value);
+          CoTaskMemFree(value);
+        }
+        headers->Release();
+      }
+      requestForHeaders->Release();
+    }
+
+    AudioFetchResult res = winhttp_fetch_audio(target, referer, rangeHeader);
+    std::vector<unsigned char> body(res.body.begin(), res.body.end());
+    if (!res.ok) {
+      // Не отдаём HTML/пустышки: 404 → <audio> onError → плеер переключает источник
+      Respond(m_env, args, 404, L"Not Found", "text/plain; charset=utf-8", std::vector<unsigned char>(), "");
+      return S_OK;
+    }
+
+    if (res.status == 206 && !res.contentRange.empty()) {
+      Respond(m_env, args, 206, L"Partial Content", "audio/mpeg", body, res.contentRange);
+    } else {
+      Respond(m_env, args, 200, L"OK", "audio/mpeg", body, "");
+    }
+    return S_OK;
+  }
+
+  explicit AudioStreamHandler(ICoreWebView2Environment *env) : m_env(env) {
+    if (m_env) m_env->AddRef();
+  }
+  virtual ~AudioStreamHandler() {
+    if (m_env) m_env->Release();
+  }
+
+private:
+  ICoreWebView2Environment *m_env = nullptr;
+  std::atomic<ULONG> m_refs{1};
+};
+
+
+// Базовый base64 для нативного аудио-моста (MP3 → base64 → blob URL в <audio>)
+static const char kBase64Alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static std::string base64_encode(const unsigned char *data, size_t size) {
+  std::string out;
+  out.reserve(((size + 2) / 3) * 4);
+  for (size_t i = 0; i < size; i += 3) {
+    unsigned int octetA = data[i];
+    unsigned int octetB = (i + 1 < size) ? data[i + 1] : 0;
+    unsigned int octetC = (i + 2 < size) ? data[i + 2] : 0;
+    unsigned int triple = (octetA << 16) | (octetB << 8) | octetC;
+    out.push_back(kBase64Alphabet[(triple >> 18) & 0x3F]);
+    out.push_back(kBase64Alphabet[(triple >> 12) & 0x3F]);
+    out.push_back((i + 1 < size) ? kBase64Alphabet[(triple >> 6) & 0x3F] : '=');
+    out.push_back((i + 2 < size) ? kBase64Alphabet[triple & 0x3F] : '=');
+  }
+  return out;
+}
+
+// Отдельная сессия для аудио: сырые байты (без gzip), длинный таймаут приёма
 static std::string winhttp_download_binary(const std::string &urlStr, const std::string &refererStr) {
   std::wstring wurl = webview::detail::widen_string(urlStr);
   URL_COMPONENTS uc = {};
@@ -807,10 +1096,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
           if (SUCCEEDED(wv2->get_Environment(&env)) && env) {
             wv->AddWebResourceRequestedFilter(
                 L"https://byazen.app/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT);
+            wv->AddWebResourceRequestedFilter(
+                L"https://byazen.app/stream/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA);
             EventRegistrationToken wrToken = {};
             auto *memServer = new InMemoryAppServer(env);
             wv->add_WebResourceRequested(memServer, &wrToken);
             memServer->Release();
+            EventRegistrationToken asToken = {};
+            auto *audioStream = new AudioStreamHandler(env);
+            wv->add_WebResourceRequested(audioStream, &asToken);
+            audioStream->Release();
             env->Release();
             wv->Navigate(L"https://byazen.app/index.html");
             servedFromMemory = true;

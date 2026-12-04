@@ -1,6 +1,6 @@
 import type { OnlineSource, SourceKind, Track, YouTubeItem } from './types';
 import { makeCover } from './cover';
-import { isLikelyAudioUrl, nativeAudioDownload } from './downloads';
+import { isLikelyAudioUrl, nativeAudioDownload, hitmoBridgeUrl } from './downloads';
 
 const DEEZER = 'https://api.deezer.com';
 const ITUNES = 'https://itunes.apple.com/search';
@@ -1049,7 +1049,14 @@ export async function resolveHitmoStreamUrl(rawUrl: string): Promise<string | nu
   }
 
   if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
-    // 1) Быстрый путь — конечный CDN-адрес после редиректов
+    // 0) Мгновенный путь: нативный потоковый мост byazen.app/stream/<base64url(url)>
+    //    (WinHTTP + Referer + Range прямо в <audio>, старт < 0.5 с, перемотка через 206)
+    const bridge = hitmoBridgeUrl(url);
+    if (bridge) {
+      hitmoResolveCache.set(url, { ts: Date.now(), url: bridge });
+      return bridge;
+    }
+    // 1) Одношаговое разрешение CDN-адреса после редиректов
     try {
       const raw = await window.byazenNativeHttp('GET', url, '', '', referer, 'resolve');
       if (raw) {

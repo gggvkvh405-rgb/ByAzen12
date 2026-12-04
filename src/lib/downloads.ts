@@ -63,6 +63,34 @@ export function isLikelyAudioUrl(_url: string, contentType?: string): boolean {
 }
 
 const nativeAudioCache = new Map<string, string>();
+const hitmoBridgeCache = new Map<string, string>();
+
+/** True, если работаем внутри ByAzen.exe (WebView2 с нативным мостом). */
+export function isDesktopBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.__BYAZEN_DESKTOP__ || typeof window.byazenNativeHttp === 'function')
+  );
+}
+
+/**
+ * URL для <audio> внутри ByAzen.exe: https://byazen.app/stream/<base64url(url)>.
+ * Нативный AudioStreamHandler скачивает MP3 через WinHTTP (с Referer Hitmo и Range)
+ * и отдаёт в WebView2 как audio/mpeg (200/206) — мгновенно и без HTML-ошибок.
+ */
+export function hitmoBridgeUrl(url: string): string | null {
+  if (!isDesktopBridge()) return null;
+  const cached = hitmoBridgeCache.get(url);
+  if (cached) return cached;
+  try {
+    const b64 = btoa(url).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const bridge = `https://byazen.app/stream/${b64}`;
+    hitmoBridgeCache.set(url, bridge);
+    return bridge;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Гарантированная загрузка MP3 через нативный WinHTTP с Referer → blob URL.
