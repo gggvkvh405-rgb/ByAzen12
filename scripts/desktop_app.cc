@@ -363,6 +363,36 @@ struct AudioFetchResult {
   std::string body;  // сырые байты
 };
 
+// Разбор байтового диапазона "bytes=A-B" → true при успехе (первый диапазон, если их несколько)
+static bool parse_byte_range(const std::string &spec, long long &start, long long &end) {
+  start = -1;
+  end = -1;
+  if (spec.rfind("bytes=", 0) != 0) return false;
+  std::string body = spec.substr(6);
+  size_t comma = body.find(',');
+  if (comma != std::string::npos) body = body.substr(0, comma);
+  size_t dash = body.find('-');
+  if (dash == std::string::npos) return false;
+  try {
+    start = std::stoll(body.substr(0, dash));
+    std::string endS = body.substr(dash + 1);
+    if (!endS.empty()) end = std::stoll(endS);
+  } catch (...) {
+    return false;
+  }
+  return start >= 0;
+}
+
+// Ограничиваем любой Range сверху chunkBytes: запрос без Range и открытый "bytes=N-"
+// превращаем в ограниченный диапазон — так <audio> получает первые байты сразу,
+// а не ждёт весь MP3 целиком на UI-потоке.
+static std::string clamp_range_header(const std::string &in, long long chunkBytes) {
+  long long start = 0, end = -1;
+  if (!parse_byte_range(in, start, end)) start = 0;
+  if (end < 0 || end >= start + chunkBytes) end = start + chunkBytes - 1;
+  return "bytes=" + std::to_string(start) + "-" + std::to_string(end);
+}
+
 // Скачивает файл (или его диапазон) с Referer — MT-безопасно: дергается WebResourceRequested-хендлером.
 static AudioFetchResult winhttp_fetch_audio(
     const std::string &urlStr,
@@ -581,7 +611,9 @@ public:
     size_t pathStart = target.find('/', schemeEnd == std::string::npos ? 0 : schemeEnd + 3);
     referer = (pathStart == std::string::npos ? target + "/" : target.substr(0, pathStart) + "/");
 
-    // Пробрасываем Range, если плеер его прислал (перемотка и частичная буферизация)
+    // Пробрасываем Range, если плеер его прислал, но всегда ограничиваем 1 МБ:
+    // <audio> (Chromium) при старте шлёт "bytes=0-" (открытый диапазон = весь файл).
+    // Ограничение превращает запуск в настоящий streaming — UI-поток не блокируется на весь MP3.
     std::string rangeHeader;
     ICoreWebView2WebResourceRequest *requestForHeaders = nullptr;
     if (SUCCEEDED(args->get_Request(&requestForHeaders)) && requestForHeaders) {
@@ -597,7 +629,9 @@ public:
       requestForHeaders->Release();
     }
 
-    AudioFetchResult res = winhttp_fetch_audio(target, referer, rangeHeader);
+    const std::string effectiveRange = clamp_range_header(rangeHeader, 1024 * 1024);
+
+    AudioFetchResult res = winhttp_fetch_audio(target, referer, effectiveRange);
     std::vector<unsigned char> body(res.body.begin(), res.body.end());
     if (!res.ok) {
       // Не отдаём HTML/пустышки: 404 → <audio> onError → плеер переключает источник
@@ -605,8 +639,16 @@ public:
       return S_OK;
     }
 
-    if (res.status == 206 && !res.contentRange.empty()) {
-      Respond(m_env, args, 206, L"Partial Content", "audio/mpeg", body, res.contentRange);
+    if (res.status == 206) {
+      std::string contentRange = res.contentRange;
+      if (contentRange.empty()) {
+        long long rs = 0, re = 0;
+        if (parse_byte_range(effectiveRange, rs, re)) {
+          re = rs + static_cast<long long>(body.size()) - 1;
+          contentRange = "bytes " + std::to_string(rs) + "-" + std::to_string(re) + "/*";
+        }
+      }
+      Respond(m_env, args, 206, L"Partial Content", "audio/mpeg", body, contentRange);
     } else {
       Respond(m_env, args, 200, L"OK", "audio/mpeg", body, "");
     }
