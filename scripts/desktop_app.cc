@@ -224,6 +224,12 @@ public:
       ICoreWebView2 * /*sender*/,
       ICoreWebView2WebResourceRequestedEventArgs *args) override {
     if (!args || !m_env) return S_OK;
+    // ВАЖНО: WebResourceRequested вызывается у ВСЕХ обработчиков события,
+    // поэтому отвечаем только на запрос документа — остальные отдаём без put_Response.
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    if (FAILED(args->get_ResourceContext(&context))) return S_OK;
+    if (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT) return S_OK;
+
     IStream *stream = SHCreateMemStream(
         reinterpret_cast<const BYTE *>(kByAzenAppHtml),
         static_cast<UINT>(kByAzenAppHtmlLen));
@@ -531,6 +537,12 @@ public:
       ICoreWebView2 * /*sender*/,
       ICoreWebView2WebResourceRequestedEventArgs *args) override {
     if (!args || !m_env) return S_OK;
+
+    // Отвечаем ТОЛЬКО на медиа-запросы /stream/* — на всё остальное ничего не кладём,
+    // иначе наш ответ 404 перекроет документ, отданный InMemoryAppServer.
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    if (FAILED(args->get_ResourceContext(&context))) return S_OK;
+    if (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA) return S_OK;
 
     ICoreWebView2WebResourceRequest *request = nullptr;
     std::wstring uri;
