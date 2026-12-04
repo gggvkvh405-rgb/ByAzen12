@@ -5,6 +5,8 @@ export type SourceKind =
   | 'itunes'
   | 'audius'
   | 'youtube'
+  | 'spotify'
+  | 'yandex'
   | 'vk';
 
 export interface Track {
@@ -17,12 +19,14 @@ export interface Track {
   duration: number;
   genre?: string;
   source: SourceKind;
-  /** 30-секундное превью */
+  /** 30-секундное превью (если ещё не подтянут полный поток) */
   preview?: boolean;
-  /** Ссылка на оригинал (Spotify / YouTube / VK) */
+  /** Ссылка на оригинал (Spotify / Яндекс / YouTube / VK) */
   externalUrl?: string;
-  /** ID видео для встроенного YouTube-плеера */
+  /** ID видео для встроенного YouTube-плеера или ленивого извлечения полного потока */
   youtubeId?: string;
+  /** Текстовый ключ для автоматического подбора полного аудиопотока («Артист — Название») */
+  streamQuery?: string;
   /** ID встроенного процедурного трека (100% офлайн-фолбэк) */
   synthId?: string;
 }
@@ -37,7 +41,15 @@ export type ViewId =
   | 'online'
   | 'vk';
 
-export type OnlineSource = 'deezer' | 'itunes' | 'audius' | 'youtube' | 'spotify';
+export type OnlineSource =
+  | 'all'
+  | 'spotify'
+  | 'yandex'
+  | 'vk_catalog'
+  | 'youtube'
+  | 'deezer'
+  | 'itunes'
+  | 'audius';
 
 export interface YouTubeItem {
   id: string;

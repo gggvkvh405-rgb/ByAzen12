@@ -21,6 +21,18 @@ export function DotifyIcon({ size = 18, className = '' }: IconProps) {
   );
 }
 
+export function YandexIcon({ size = 18, className = '' }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+      <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.5" />
+      <path
+        d="M14.6 7h-1.8c-2.1 0-3.5 1.1-3.5 2.9 0 1.3.7 2.2 2 2.7L9 17h1.9l2.1-4h1V17h1.7V7h-1.1Zm-.6 4.4h-1c-1.1 0-1.9-.5-1.9-1.5 0-1 .8-1.5 1.9-1.5h1v3Z"
+        fill="currentColor"
+      />
+    </svg>
+  );
+}
+
 export function VkIcon({ size = 18, className = '' }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">

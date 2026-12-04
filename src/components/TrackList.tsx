@@ -20,6 +20,8 @@ const sourceLabel: Record<Track['source'], string> = {
   itunes: 'APPLE',
   audius: 'AUDIUS',
   youtube: 'YOUTUBE',
+  spotify: 'DOTIFY',
+  yandex: 'ЯНДЕКС',
   vk: 'VK',
 };
 

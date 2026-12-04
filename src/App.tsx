@@ -12,6 +12,7 @@ import {
   History,
   Home,
   ListMusic,
+  Loader2,
   Maximize2,
   Music2,
   Pause,
@@ -20,9 +21,12 @@ import {
   Search,
   Settings2,
   SkipForward,
+  Sparkles,
+  Tv,
   Upload,
   Wifi,
   X,
+  Zap,
 } from 'lucide-react';
 import { Logo } from './components/Logo';
 import { Vinyl } from './components/Vinyl';
@@ -32,7 +36,7 @@ import { TrackList } from './components/TrackList';
 import { PlayerBar } from './components/PlayerBar';
 import { VkSettingsModal } from './components/VkSettingsModal';
 import { YouTubeModal } from './components/YouTubeModal';
-import { DotifyIcon, VkIcon, YouTubeIcon } from './components/Icons';
+import { DotifyIcon, VkIcon, YandexIcon, YouTubeIcon } from './components/Icons';
 import { tracks as libraryTracks, genreList } from './data/tracks';
 import { makeCover } from './lib/cover';
 import { formatTime, pluralTracks } from './lib/format';
@@ -41,18 +45,22 @@ import {
   downloadPortableHtml,
   hasEmbeddedExe,
   isDesktopApp,
-  openExternalUrl,
   toggleAppFullscreen,
 } from './lib/downloads';
 import { getOfflineTrackUrl } from './lib/synth';
 import {
+  deezerChart,
   detectSearchIntent,
+  resolveFullStreamForTrack,
+  searchAllFast,
   searchAudius,
   searchDeezer,
   searchITunes,
+  searchSpotifyPlayable,
+  searchVkCatalogPlayable,
+  searchYandexMusic,
   searchYouTube,
-  spotifySearchUrl,
-  deezerChart,
+  searchYouTubeTracks,
 } from './lib/sources';
 import {
   VK_KEYS,
@@ -91,11 +99,14 @@ const ONLINE_TABS: Array<{
   icon: typeof Globe2;
   note: string;
 }> = [
-  { id: 'deezer', label: 'Deezer', icon: AudioLines, note: 'чарты и превью 30 сек' },
-  { id: 'itunes', label: 'Apple Music', icon: Music2, note: 'iTunes Search · 30 сек' },
-  { id: 'audius', label: 'Audius', icon: Cloud, note: 'полные треки' },
-  { id: 'youtube', label: 'YouTube Music', icon: YouTubeIcon as typeof Globe2, note: 'поиск · iframe-плеер' },
-  { id: 'spotify', label: 'Dotify / Spotify', icon: DotifyIcon as typeof Globe2, note: 'дотифай · глубокие ссылки' },
+  { id: 'all', label: 'Турбо · Все сразу', icon: Zap, note: 'мгновенный мульти-поиск' },
+  { id: 'spotify', label: 'Dotify / Spotify', icon: DotifyIcon as typeof Globe2, note: 'дотифай · прямо в плеере' },
+  { id: 'yandex', label: 'Яндекс Музыка', icon: YandexIcon as typeof Globe2, note: 'RU-каталог · прямо в плеере' },
+  { id: 'vk_catalog', label: 'VK Каталог', icon: VkIcon as typeof Globe2, note: 'без входа · прямо в плеере' },
+  { id: 'youtube', label: 'YouTube Music', icon: YouTubeIcon as typeof Globe2, note: 'полные треки без видео' },
+  { id: 'deezer', label: 'Deezer', icon: AudioLines, note: 'чарты + полный поток' },
+  { id: 'itunes', label: 'Apple Music', icon: Music2, note: 'iTunes + полный поток' },
+  { id: 'audius', label: 'Audius', icon: Cloud, note: 'полные релизы' },
 ];
 
 export default function App() {
@@ -127,13 +138,16 @@ export default function App() {
   const [history, setHistory] = useState<Track[]>([]);
   const [myFiles, setMyFiles] = useState<Track[]>([]);
 
-  const [onlineSource, setOnlineSource] = useState<OnlineSource>('deezer');
+  const [onlineSource, setOnlineSource] = useState<OnlineSource>('all');
   const [onlineQuery, setOnlineQuery] = useState('');
   const [onlineTracks, setOnlineTracks] = useState<Track[]>([]);
   const [youtubeResults, setYoutubeResults] = useState<YouTubeItem[]>([]);
   const [onlineLoading, setOnlineLoading] = useState(false);
   const [onlineError, setOnlineError] = useState('');
   const [youtubeItem, setYoutubeItem] = useState<YouTubeItem | null>(null);
+  const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const debounceTimerRef = useRef<number | undefined>(undefined);
 
   const [vkSettingsOpen, setVkSettingsOpen] = useState(false);
   const [vkAppId, setVkAppId] = useState('');
@@ -160,9 +174,80 @@ export default function App() {
 
   /* ---------------------------- плеер ---------------------------- */
 
+  const patchTrackStream = useCallback(
+    (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
+      const updater = (items: Track[]) =>
+        items.map((item) =>
+          item.id === trackId
+            ? {
+                ...item,
+                src: url,
+                preview: false,
+                duration: fullDuration || item.duration,
+                youtubeId: ytId || item.youtubeId,
+              }
+            : item,
+        );
+      setQueue(updater);
+      setOnlineTracks(updater);
+      setVkTracks(updater);
+      setFavorites(updater);
+      setHistory(updater);
+    },
+    [],
+  );
+
   const playTrack = useCallback(
     (track: Track, list: Track[]) => {
-      if (!track.src) {
+      if (current?.id === track.id && queue === list && track.src) {
+        setIsPlaying((p) => !p);
+        return;
+      }
+
+      // Если у трека уже есть аудиопоток (полный или мгновенный старт) — сразу включаем!
+      if (track.src) {
+        setQueue(list);
+        const nextIndex = list.findIndex((t) => t.id === track.id);
+        setIndex(nextIndex >= 0 ? nextIndex : 0);
+        setCurrentTime(0);
+        setIsPlaying(true);
+
+        // Если это лишь 30-сек превью из Spotify / Яндекс / Deezer / Apple, тихо в фоне подтягиваем полный поток
+        if (track.preview && (track.streamQuery || track.youtubeId)) {
+          void resolveFullStreamForTrack(track).then((resolved) => {
+            if (resolved?.url && resolved.url !== track.src) {
+              patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId);
+            }
+          });
+        }
+        return;
+      }
+
+      // Если прямого src ещё нет (например, трек из Spotify / Яндекс / VK / YouTube Music) —
+      // извлекаем аудиопоток и запускаем прямо в нашем плеере БЕЗ перехода на внешние сайты!
+      setResolvingTrackId(track.id);
+      flash(`Подключаем поток в плеере: ${track.artist} — ${track.title}…`);
+      void resolveFullStreamForTrack(track).then((resolved) => {
+        setResolvingTrackId((id) => (id === track.id ? null : id));
+        if (resolved?.url) {
+          const readyTrack: Track = {
+            ...track,
+            src: resolved.url,
+            preview: false,
+            duration: resolved.duration || track.duration,
+            youtubeId: resolved.youtubeId || track.youtubeId,
+          };
+          const updatedList = list.map((t) => (t.id === track.id ? readyTrack : t));
+          patchTrackStream(track.id, resolved.url, resolved.duration, resolved.youtubeId);
+          setQueue(updatedList);
+          const nextIndex = updatedList.findIndex((t) => t.id === track.id);
+          setIndex(nextIndex >= 0 ? nextIndex : 0);
+          setCurrentTime(0);
+          setIsPlaying(true);
+          return;
+        }
+
+        // Резерв: встроенное модальное окно внутри нашего приложения (тоже без ухода из ByAzen)
         if (track.youtubeId) {
           setYoutubeItem({
             id: track.youtubeId,
@@ -172,20 +257,12 @@ export default function App() {
             duration: track.duration,
             url: track.externalUrl || '',
           });
+        } else {
+          flash('Не удалось получить прямой аудиопоток для этого трека. Попробуйте соседнюю версию в списке.');
         }
-        return;
-      }
-      if (current?.id === track.id && queue === list) {
-        setIsPlaying((p) => !p);
-        return;
-      }
-      setQueue(list);
-      const nextIndex = list.findIndex((t) => t.id === track.id);
-      setIndex(nextIndex >= 0 ? nextIndex : 0);
-      setCurrentTime(0);
-      setIsPlaying(true);
+      });
     },
-    [current?.id, queue],
+    [current?.id, flash, patchTrackStream, queue],
   );
 
   const togglePlay = useCallback(() => {
@@ -438,69 +515,117 @@ export default function App() {
 
   /* --------------------------- онлайн --------------------------- */
 
-  const openSpotify = useCallback(
-    (query: string) => {
-      const url = spotifySearchUrl(query);
-      openExternalUrl(url);
-      flash('Открыли поиск Dotify / Spotify.');
-    },
-    [flash],
-  );
-
   const loadOnline = useCallback(
-    async (source: OnlineSource, query: string) => {
-      const intent = detectSearchIntent(query);
-      if (source === 'spotify' || intent.service === 'spotify') {
-        setOnlineSource('spotify');
-        openSpotify(intent.query || query);
-        return;
+    async (source: OnlineSource, rawQuery: string) => {
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+
+      const intent = detectSearchIntent(rawQuery);
+      const effectiveSource =
+        source === 'all' && intent.service ? intent.service : source;
+      if (effectiveSource !== source) {
+        setOnlineSource(effectiveSource);
       }
+
+      const query = intent.service ? intent.query : rawQuery.trim();
       setOnlineLoading(true);
       setOnlineError('');
+
       try {
-        if (source === 'youtube') {
-          const items = await searchYouTube(query.trim() || 'phonk mono');
-          setYoutubeResults(items);
-          if (!items.length) setOnlineError('YouTube Music ничего не вернул. Попробуйте другой запрос.');
+        if (effectiveSource === 'all') {
+          let receivedPartial = false;
+          const finalList = await searchAllFast(
+            query,
+            (partial) => {
+              if (controller.signal.aborted) return;
+              receivedPartial = true;
+              setOnlineTracks(partial);
+              setOnlineLoading(false);
+            },
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          if (!receivedPartial) setOnlineTracks(finalList);
+          if (!finalList.length) setOnlineError('Ничего не найдено. Измените запрос.');
+        } else if (effectiveSource === 'spotify') {
+          const list = await searchSpotifyPlayable(query, controller.signal);
+          if (controller.signal.aborted) return;
+          setOnlineTracks(list);
+          if (!list.length) setOnlineError('Dotify / Spotify ничего не нашёл по этому запросу.');
+        } else if (effectiveSource === 'yandex') {
+          const list = await searchYandexMusic(query, controller.signal);
+          if (controller.signal.aborted) return;
+          setOnlineTracks(list);
+          if (!list.length) setOnlineError('Яндекс Музыка ничего не вернула. Попробуйте другой запрос.');
+        } else if (effectiveSource === 'vk_catalog') {
+          const list = await searchVkCatalogPlayable(query, controller.signal);
+          if (controller.signal.aborted) return;
+          setOnlineTracks(list);
+          if (!list.length) setOnlineError('Открытый каталог VK ничего не нашёл.');
+        } else if (effectiveSource === 'youtube') {
+          const [tracksList, rawYt] = await Promise.all([
+            searchYouTubeTracks(query || 'phonk', controller.signal),
+            searchYouTube(query || 'phonk', controller.signal),
+          ]);
+          if (controller.signal.aborted) return;
+          setOnlineTracks(tracksList);
+          setYoutubeResults(rawYt);
+          if (!tracksList.length) setOnlineError('YouTube Music ничего не вернул. Попробуйте другой запрос.');
         } else {
           let list: Track[] = [];
-          if (source === 'deezer') list = query.trim() ? await searchDeezer(query) : await deezerChart();
-          if (source === 'itunes') list = await searchITunes(query.trim() || 'ambient');
-          if (source === 'audius') list = await searchAudius(query.trim() || 'electronic');
+          if (effectiveSource === 'deezer') {
+            list = query ? await searchDeezer(query, controller.signal) : await deezerChart(controller.signal);
+          }
+          if (effectiveSource === 'itunes') {
+            list = await searchITunes(query || 'top hits', controller.signal);
+          }
+          if (effectiveSource === 'audius') {
+            list = await searchAudius(query || 'electronic', controller.signal);
+          }
+          if (controller.signal.aborted) return;
           setOnlineTracks(list);
           if (!list.length) setOnlineError('Ничего не найдено. Измените запрос.');
         }
       } catch {
-        setOnlineError(
-          'Источник не ответил. Проверьте сеть или повторите запрос — для Deezer встроены CORS-фолбэки.',
-        );
+        if (!controller.signal.aborted) {
+          setOnlineError('Источник временно не ответил. Проверьте сеть или переключитесь на «Турбо · Все сразу».');
+        }
       } finally {
-        setOnlineLoading(false);
+        if (!controller.signal.aborted) {
+          setOnlineLoading(false);
+        }
       }
     },
-    [openSpotify],
+    [],
   );
 
   const selectOnlineSource = useCallback(
     (source: OnlineSource) => {
       setOnlineSource(source);
       setOnlineError('');
-      setOnlineTracks([]);
-      setYoutubeResults([]);
-      if (source === 'spotify') {
-        openSpotify(onlineQuery);
-      } else if (source === 'deezer' && !onlineQuery.trim()) {
-        void loadOnline('deezer', '');
-      } else if (source === 'youtube' && onlineQuery.trim()) {
-        void loadOnline('youtube', onlineQuery);
+      void loadOnline(source, onlineQuery);
+    },
+    [loadOnline, onlineQuery],
+  );
+
+  // Мгновенный живой поиск по мере ввода (280 мс debounce + отмена прошлых запросов)
+  const handleOnlineQueryChange = useCallback(
+    (value: string) => {
+      setOnlineQuery(value);
+      if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
+      if (value.trim().length >= 2 || value.trim().length === 0) {
+        debounceTimerRef.current = window.setTimeout(() => {
+          void loadOnline(onlineSource, value);
+        }, 280);
       }
     },
-    [loadOnline, onlineQuery, openSpotify],
+    [loadOnline, onlineSource],
   );
 
   useEffect(() => {
-    if (view === 'online' && onlineSource === 'deezer' && !onlineTracks.length && !onlineLoading) {
-      void loadOnline('deezer', '');
+    if (view === 'online' && !onlineTracks.length && !onlineLoading) {
+      void loadOnline(onlineSource, onlineQuery);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
@@ -630,25 +755,39 @@ export default function App() {
 
   const runVkSearch = useCallback(
     async (query: string) => {
-      if (!vkToken) {
-        setVkSettingsOpen(true);
-        return;
-      }
-      if (!query.trim()) return;
+      const q = query.trim();
       setVkLoading(true);
       setVkError('');
       try {
-        const items = await vkSearchAudio(vkToken, query.trim());
-        setVkTracks(items.map(mapVkTrack));
-        if (!items.length) setVkError('Поиск VK ничего не нашёл.');
-      } catch (error) {
-        setVkError(formatVkError(error));
+        if (vkToken) {
+          try {
+            const items = await vkSearchAudio(vkToken, q || 'хиты');
+            if (items.length) {
+              setVkTracks(items.map(mapVkTrack));
+              return;
+            }
+          } catch (error) {
+            setVkError(`${formatVkError(error)} Включён открытый потоковый каталог VK.`);
+          }
+        }
+        // Открытый каталог VK — работает сразу без токена и играет прямо в нашем плеере!
+        const fallbackTracks = await searchVkCatalogPlayable(q || 'хиты вк музыка');
+        setVkTracks(fallbackTracks);
+      } catch {
+        setVkError('Не удалось загрузить каталог VK. Проверьте соединение.');
       } finally {
         setVkLoading(false);
       }
     },
     [vkToken],
   );
+
+  useEffect(() => {
+    if (view === 'vk' && !vkTracks.length && !vkLoading) {
+      void runVkSearch(vkSearchQuery);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
 
   /* --------------------------- рендер --------------------------- */
 
@@ -669,10 +808,23 @@ export default function App() {
         onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)}
         onEnded={() => next(true)}
         onError={() => {
-          if (current?.src) {
-            setIsPlaying(false);
-            flash('Поток недоступен. Возможно, источник запретил прямое воспроизведение.');
+          if (!current?.src) return;
+          // Авто-исцеление потока: если прямая ссылка устарела или заблокирована CORS, ищем рабочее зеркало в плеере
+          if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
+            flash('Переподключаем резервный аудиопоток внутри плеера…');
+            void resolveFullStreamForTrack({ ...current, src: undefined }).then((backup) => {
+              if (backup?.url && backup.url !== current.src) {
+                patchTrackStream(current.id, backup.url, backup.duration, backup.youtubeId);
+                setIsPlaying(true);
+              } else {
+                setIsPlaying(false);
+                flash('Этот аудиопоток временно недоступен — выберите соседнюю версию трека.');
+              }
+            });
+            return;
           }
+          setIsPlaying(false);
+          flash('Поток недоступен.');
         }}
       />
 
@@ -819,10 +971,34 @@ export default function App() {
                     <br />
                     ЗВУК.
                   </h1>
-                  <p className="mt-6 max-w-md text-sm leading-relaxed text-white/40">
-                    Локальная библиотека, честные превью и полные треки из открытых источников.
-                    Никаких цветных акцентов — только форма, ритм и тишина между нотами.
+                  <p className="mt-6 max-w-lg text-sm leading-relaxed text-white/40">
+                    Единый монохромный плеер для локальных файлов, Dotify / Spotify, Яндекс Музыки,
+                    VK и YouTube Music — прямо внутри окна без перехода на сторонние сайты.
                   </p>
+                  <form
+                    className="mt-7 flex max-w-xl flex-col gap-2 sm:flex-row"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      setView('online');
+                      void loadOnline('all', onlineQuery);
+                    }}
+                  >
+                    <div className="relative flex-1">
+                      <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-white/30" />
+                      <input
+                        value={onlineQuery}
+                        onChange={(event) => setOnlineQuery(event.target.value)}
+                        placeholder="Быстрый поиск трека (Spotify, Яндекс, VK, YouTube)…"
+                        className="w-full border border-white/12 bg-panel py-3 pl-10 pr-4 text-xs outline-none transition-colors placeholder:text-white/25 focus:border-white/40"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="inline-flex items-center justify-center gap-1.5 bg-white px-5 py-3 text-[11px] font-semibold tracking-[0.14em] text-black hover:opacity-85"
+                    >
+                      <Zap size={13} /> СЛУШАТЬ ОНЛАЙН
+                    </button>
+                  </form>
                 </div>
               </section>
 
@@ -1028,7 +1204,7 @@ export default function App() {
               <SectionHeader
                 eyebrow="СЕТЬ / 005"
                 title="Онлайн-источники"
-                description="Deezer и Apple Music — превью по 30 секунд. Audius — полные треки. YouTube Music — встроенный iframe. Dotify / Spotify — поиск по глубокой ссылке."
+                description="Dotify / Spotify, Яндекс Музыка, VK, YouTube Music, Deezer, Apple Music и Audius — все треки запускаются прямо внутри плеера ByAzen без перехода на внешние сайты."
               />
 
               <div className="no-scrollbar mt-8 flex gap-2 overflow-x-auto pb-2">
@@ -1062,6 +1238,7 @@ export default function App() {
                 className="mt-5 flex flex-col gap-2 sm:flex-row"
                 onSubmit={(event) => {
                   event.preventDefault();
+                  if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
                   void loadOnline(onlineSource, onlineQuery);
                 }}
               >
@@ -1069,14 +1246,28 @@ export default function App() {
                   <Search size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-white/30" />
                   <input
                     value={onlineQuery}
-                    onChange={(event) => setOnlineQuery(event.target.value)}
+                    onChange={(event) => handleOnlineQueryChange(event.target.value)}
                     placeholder={
                       onlineSource === 'spotify'
-                        ? 'дотифай phonk · dotify · спотифай · spotify'
-                        : 'Трек, артист или жанр…'
+                        ? 'дотифай phonk, артист или ссылка open.spotify.com/track/…'
+                        : onlineSource === 'yandex'
+                          ? 'Яндекс Музыка: артист, трек или жанр…'
+                          : onlineSource === 'vk_catalog'
+                            ? 'Поиск треков VK прямо в плеере…'
+                            : 'Живой турбо-поиск: трек, артист, дотифай, яндекс, вк…'
                     }
-                    className="w-full border border-white/10 bg-panel py-3.5 pl-11 pr-4 text-sm outline-none transition-colors placeholder:text-white/25 focus:border-white/35"
+                    className="w-full border border-white/10 bg-panel py-3.5 pl-11 pr-10 text-sm outline-none transition-colors placeholder:text-white/25 focus:border-white/35"
                   />
+                  {onlineQuery && (
+                    <button
+                      type="button"
+                      onClick={() => handleOnlineQueryChange('')}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-white/35 hover:text-white"
+                      aria-label="Очистить запрос"
+                    >
+                      <X size={15} />
+                    </button>
+                  )}
                 </div>
                 <button
                   type="submit"
@@ -1086,36 +1277,45 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => openSpotify(onlineQuery)}
-                  className="flex items-center justify-center gap-2 border border-white/20 px-5 py-3.5 text-xs tracking-[0.1em] text-white/70 transition-colors hover:border-white/45 hover:text-white"
+                  onClick={() => selectOnlineSource('spotify')}
+                  className={`flex items-center justify-center gap-2 border px-4 py-3.5 text-xs tracking-[0.08em] transition-colors ${
+                    onlineSource === 'spotify'
+                      ? 'border-white bg-white text-black font-semibold'
+                      : 'border-white/20 text-white/75 hover:border-white/45 hover:text-white'
+                  }`}
                 >
                   <DotifyIcon size={15} /> дотифай (Spotify)
                 </button>
+                <button
+                  type="button"
+                  onClick={() => selectOnlineSource('yandex')}
+                  className={`flex items-center justify-center gap-2 border px-4 py-3.5 text-xs tracking-[0.08em] transition-colors ${
+                    onlineSource === 'yandex'
+                      ? 'border-white bg-white text-black font-semibold'
+                      : 'border-white/20 text-white/75 hover:border-white/45 hover:text-white'
+                  }`}
+                >
+                  <YandexIcon size={15} /> Яндекс
+                </button>
               </form>
 
-              {onlineSource === 'spotify' && (
-                <div className="mt-8 border border-white/10 bg-panel p-8 sm:p-12">
-                  <DotifyIcon size={30} className="text-white/70" />
-                  <h3 className="mt-5 font-display text-2xl">Dotify / Spotify</h3>
-                  <p className="mt-3 max-w-xl text-sm leading-relaxed text-white/45">
-                    Встроенного воспроизведения нет: Spotify не отдаёт полные треки сторонним
-                    плеерам. Мы открываем поиск в Spotify по глубокой ссылке. Понимаем запросы
-                    «дотифай», «dotify», «спотифай» и «spotify» одинаково.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => openSpotify(onlineQuery)}
-                    className="mt-6 inline-flex items-center gap-2 bg-white px-6 py-3 text-xs font-semibold tracking-[0.12em] text-black hover:opacity-85"
-                  >
-                    ОТКРЫТЬ ПОИСК <ExternalLink size={14} />
-                  </button>
-                </div>
-              )}
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/38">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles size={12} className="text-white/55" />
+                  Все найденные треки играют внутри ByAzen. Для 30-сек превью полный поток догружается в фоне автоматически.
+                </span>
+                {resolvingTrackId && (
+                  <span className="inline-flex items-center gap-1.5 text-white/80">
+                    <Loader2 size={12} className="animate-spin" />
+                    Подключаем полный аудиопоток…
+                  </span>
+                )}
+              </div>
 
               {onlineLoading && (
-                <div className="mt-10 flex items-center gap-3 text-xs tracking-[0.18em] text-white/40">
+                <div className="mt-6 flex items-center gap-3 text-xs tracking-[0.18em] text-white/45">
                   <span className="h-3 w-3 animate-spin rounded-full border border-white/25 border-t-white" />
-                  ЗАГРУЖАЕМ ИСТОЧНИК…
+                  ТУРБО-ПОИСК ПО ИСТОЧНИКАМ…
                 </div>
               )}
 
@@ -1125,57 +1325,60 @@ export default function App() {
                 </div>
               )}
 
-              {!onlineLoading && onlineSource === 'youtube' && youtubeResults.length > 0 && (
-                <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                  {youtubeResults.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setYoutubeItem(item)}
-                      className="group border border-white/10 bg-panel text-left transition-colors hover:border-white/35"
-                    >
-                      <div className="relative aspect-video overflow-hidden bg-black">
-                        {item.thumbnail && (
-                          <img
-                            src={item.thumbnail}
-                            alt=""
-                            className="h-full w-full object-cover grayscale transition-transform duration-500 group-hover:scale-105"
-                            loading="lazy"
-                          />
-                        )}
-                        <span className="absolute inset-0 grid place-items-center bg-black/30 opacity-0 transition-opacity group-hover:opacity-100">
-                          <span className="grid h-12 w-12 place-items-center rounded-full bg-white text-black">
-                            <Play size={18} fill="currentColor" />
-                          </span>
-                        </span>
-                        <span className="absolute bottom-2 right-2 bg-black/85 px-1.5 py-0.5 text-[10px] tabular-nums">
-                          {formatTime(item.duration)}
-                        </span>
-                      </div>
-                      <div className="p-4">
-                        <p className="line-clamp-2 text-sm font-medium leading-snug">{item.title}</p>
-                        <p className="mt-2 truncate text-xs text-white/40">{item.channel}</p>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <div className="mt-6">
+                <TrackList
+                  tracks={onlineTracks}
+                  currentId={current?.id}
+                  isPlaying={isPlaying}
+                  favoriteIds={favoriteIds}
+                  onPlay={playTrack}
+                  onToggleFavorite={toggleFavorite}
+                  emptyText={
+                    onlineLoading
+                      ? 'Ищем треки параллельно по узлам…'
+                      : 'Начните печатать название песни или артиста — результаты появятся мгновенно.'
+                  }
+                />
+              </div>
 
-              {!onlineLoading && onlineSource !== 'youtube' && onlineSource !== 'spotify' && (
-                <div className="mt-8">
-                  <TrackList
-                    tracks={onlineTracks}
-                    currentId={current?.id}
-                    isPlaying={isPlaying}
-                    favoriteIds={favoriteIds}
-                    onPlay={playTrack}
-                    onToggleFavorite={toggleFavorite}
-                    emptyText={
-                      onlineSource === 'deezer'
-                        ? 'Введите запрос или дождитесь загрузки чарта Deezer.'
-                        : 'Введите запрос и нажмите «Найти».'
-                    }
-                  />
+              {onlineSource === 'youtube' && youtubeResults.length > 0 && (
+                <div className="mt-12">
+                  <div className="mb-4 flex items-center gap-2 text-xs tracking-[0.18em] text-white/40">
+                    <Tv size={14} /> ВИДЕОКЛИПЫ YOUTUBE (ОПЦИОНАЛЬНО ВНУТРИ ОКНА)
+                  </div>
+                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+                    {youtubeResults.slice(0, 9).map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setYoutubeItem(item)}
+                        className="group border border-white/10 bg-panel text-left transition-colors hover:border-white/35"
+                      >
+                        <div className="relative aspect-video overflow-hidden bg-black">
+                          {item.thumbnail && (
+                            <img
+                              src={item.thumbnail}
+                              alt=""
+                              className="h-full w-full object-cover grayscale transition-transform duration-500 group-hover:scale-105"
+                              loading="lazy"
+                            />
+                          )}
+                          <span className="absolute inset-0 grid place-items-center bg-black/30 opacity-0 transition-opacity group-hover:opacity-100">
+                            <span className="grid h-12 w-12 place-items-center rounded-full bg-white text-black">
+                              <Play size={18} fill="currentColor" />
+                            </span>
+                          </span>
+                          <span className="absolute bottom-2 right-2 bg-black/85 px-1.5 py-0.5 text-[10px] tabular-nums">
+                            {formatTime(item.duration)}
+                          </span>
+                        </div>
+                        <div className="p-4">
+                          <p className="line-clamp-2 text-sm font-medium leading-snug">{item.title}</p>
+                          <p className="mt-2 truncate text-xs text-white/40">{item.channel}</p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -1227,45 +1430,52 @@ export default function App() {
                   </button>
                 </div>
               ) : (
-                <div className="mt-8 border border-white/10 bg-panel p-8 sm:p-10">
-                  <VkIcon size={28} className="text-white/60" />
-                  <h3 className="mt-5 font-display text-xl">Подключите аккаунт VK</h3>
-                  <p className="mt-3 max-w-2xl text-sm leading-relaxed text-white/45">
-                    Укажите ID приложения, Redirect URI и войдите через popup. Для file:// / exe
-                    можно вставить access_token вручную.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setVkSettingsOpen(true)}
-                    className="mt-6 bg-white px-6 py-3 text-xs font-semibold tracking-[0.12em] text-black hover:opacity-85"
-                  >
-                    ОТКРЫТЬ НАСТРОЙКИ
-                  </button>
+                <div className="mt-8 border border-white/10 bg-panel p-6 sm:p-8">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-start gap-4">
+                      <VkIcon size={26} className="mt-1 shrink-0 text-white/60" />
+                      <div>
+                        <h3 className="font-display text-lg">Открытый каталог VK работает сразу — без входа</h3>
+                        <p className="mt-1.5 max-w-2xl text-xs leading-relaxed text-white/45">
+                          Ищите и включайте любые треки ниже прямо в плеере ByAzen. А если хотите подтянуть
+                          личные сохранённые аудиозаписи своего профиля — подключите OAuth-токен в настройках.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setVkSettingsOpen(true)}
+                      className="bg-white px-5 py-2.5 text-xs font-semibold tracking-[0.12em] text-black hover:opacity-85"
+                    >
+                      ВОЙТИ В ПРОФИЛЬ VK
+                    </button>
+                  </div>
                 </div>
               )}
 
-              {vkToken && (
-                <form
-                  className="mt-5 flex flex-col gap-2 sm:flex-row"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void runVkSearch(vkSearchQuery);
-                  }}
-                >
+              <form
+                className="mt-5 flex flex-col gap-2 sm:flex-row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void runVkSearch(vkSearchQuery);
+                }}
+              >
+                <div className="relative flex-1">
+                  <Search size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-white/30" />
                   <input
                     value={vkSearchQuery}
                     onChange={(event) => setVkSearchQuery(event.target.value)}
-                    placeholder="Поиск по музыке VK…"
-                    className="flex-1 border border-white/10 bg-panel px-4 py-3 text-sm outline-none focus:border-white/35"
+                    placeholder="Быстрый поиск треков VK прямо в плеере (без перехода)…"
+                    className="w-full border border-white/10 bg-panel py-3.5 pl-11 pr-4 text-sm outline-none focus:border-white/35"
                   />
-                  <button
-                    type="submit"
-                    className="border border-white/20 px-6 py-3 text-xs tracking-[0.12em] text-white/70 hover:border-white/45 hover:text-white"
-                  >
-                    НАЙТИ В VK
-                  </button>
-                </form>
-              )}
+                </div>
+                <button
+                  type="submit"
+                  className="bg-white px-6 py-3.5 text-xs font-semibold tracking-[0.12em] text-black hover:opacity-85"
+                >
+                  {vkLoading ? 'ПОИСК…' : 'НАЙТИ В VK'}
+                </button>
+              </form>
 
               {vkError && (
                 <div className="mt-6 border border-white/20 bg-white/[0.04] p-5">
