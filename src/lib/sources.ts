@@ -31,8 +31,12 @@ const INVIDIOUS_INSTANCES = [
 const SAAVN_INSTANCES = [
   'https://saavn.dev',
   'https://jiosaavn-api-privatecvc2.vercel.app',
-  'https://saavn.me',
+  'https://jiosaavn-api-ts.vercel.app',
+  'https://saavn.sumit.co',
 ];
+
+const JAMENDO_SEARCH =
+  'https://api.jamendo.com/v3.0/tracks/?client_id=56d30c95&format=json&limit=25&audioformat=mp32';
 
 const ARCHIVE_SEARCH = 'https://archive.org/advancedsearch.php';
 
@@ -68,75 +72,82 @@ function setCachedTracks(key: string, tracks: Track[]) {
 
 async function fetchJson<T>(
   url: string,
-  timeout = 5500,
+  timeout = 3800,
   externalSignal?: AbortSignal,
 ): Promise<T> {
-  // В нативном ByAzen.exe используем прямой системный WinHTTP — 0% блокировок CORS и быстрый ответ!
-  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
-    const nativePromise = window.byazenNativeHttp('GET', url, '', '').then((raw) => {
-      if (!raw) throw new Error('Empty native HTTP response');
-      return JSON.parse(raw) as T;
-    });
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      const t = window.setTimeout(() => reject(new Error('Native HTTP timeout')), timeout);
-      externalSignal?.addEventListener(
-        'abort',
-        () => {
-          window.clearTimeout(t);
-          reject(new Error('Aborted'));
-        },
-        { once: true },
-      );
-    });
+  const browserFetch = async (): Promise<T> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
-      return await Promise.race([nativePromise, timeoutPromise]);
-    } catch {
-      // Фолбэк на стандартный fetch ниже
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return (await response.json()) as T;
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onAbort);
     }
+  };
+
+  // Запускаем нативный WinHTTP (без CORS!) И браузерный fetch ПАРАЛЛЕЛЬНО — кто ответит за первые миллисекунды, тот побеждает!
+  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+    const nativeFetch = async (): Promise<T> => {
+      const nativePromise = window.byazenNativeHttp!('GET', url, '', '').then((raw) => {
+        if (!raw) throw new Error('Empty native HTTP response');
+        return JSON.parse(raw) as T;
+      });
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        const t = window.setTimeout(() => reject(new Error('Native HTTP timeout')), timeout);
+        externalSignal?.addEventListener(
+          'abort',
+          () => {
+            window.clearTimeout(t);
+            reject(new Error('Aborted'));
+          },
+          { once: true },
+        );
+      });
+      return Promise.race([nativePromise, timeoutPromise]);
+    };
+    return raceFirstSuccess([nativeFetch, browserFetch]);
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  const onAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return (await response.json()) as T;
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onAbort);
-  }
+  return browserFetch();
 }
 
 async function fetchText(
   url: string,
-  timeout = 5500,
+  timeout = 3800,
   externalSignal?: AbortSignal,
 ): Promise<string> {
-  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+  const browserFetch = async (): Promise<string> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const raw = await window.byazenNativeHttp('GET', url, '', '');
-      if (raw) return raw;
-    } catch {
-      // Фолбэк на fetch
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return await response.text();
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onAbort);
     }
+  };
+
+  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+    const nativeFetch = async (): Promise<string> => {
+      const raw = await window.byazenNativeHttp!('GET', url, '', '');
+      if (!raw) throw new Error('Empty native text');
+      return raw;
+    };
+    return raceFirstSuccess([nativeFetch, browserFetch]);
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  const onAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    const response = await fetch(url, { signal: controller.signal });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.text();
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onAbort);
-  }
+  return browserFetch();
 }
 
 async function raceFirstSuccess<T>(tasks: Array<() => Promise<T>>): Promise<T> {
@@ -452,13 +463,27 @@ interface AudiusTrack {
   artwork?: { '150x150'?: string; '480x480'?: string; '1000x1000'?: string };
 }
 
+const DEFAULT_AUDIUS_HOSTS = [
+  'https://discoveryprovider.audius.co',
+  'https://discoveryprovider2.audius.co',
+  'https://discoveryprovider3.audius.co',
+];
+
 let audiusHosts: string[] | null = null;
 
 async function getAudiusHosts(signal?: AbortSignal): Promise<string[]> {
   if (audiusHosts?.length) return audiusHosts;
-  const data = await fetchJson<{ data?: string[] }>(AUDIUS_DISCOVERY, 4500, signal);
-  audiusHosts = (data.data || []).filter(Boolean);
-  if (!audiusHosts.length) throw new Error('Audius: нет доступных узлов');
+  try {
+    const data = await fetchJson<{ data?: string[] }>(AUDIUS_DISCOVERY, 1800, signal);
+    const list = (data.data || []).filter(Boolean);
+    if (list.length) {
+      audiusHosts = list;
+      return list;
+    }
+  } catch {
+    /* fallback to default fast hosts */
+  }
+  audiusHosts = DEFAULT_AUDIUS_HOSTS;
   return audiusHosts;
 }
 
@@ -474,7 +499,7 @@ export async function searchAudius(query: string, signal?: AbortSignal): Promise
       (host) => async () => {
         const res = await fetchJson<{ data?: AudiusTrack[] }>(
           `${host}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=ByAzen&limit=30`,
-          5000,
+          2800,
           signal,
         );
         return { host, items: res.data || [] };
@@ -552,12 +577,12 @@ export async function searchSaavnFull(
   if (cached) return cached;
 
   const tasks = SAAVN_INSTANCES.map((base) => async (): Promise<Track[]> => {
-    const data = await fetchJson<SaavnSearchResponse>(
+    const data = await fetchJson<SaavnSearchResponse & { results?: SaavnSongItem[] }>(
       `${base}/api/search/songs?query=${encodeURIComponent(q)}&limit=25`,
-      4200,
+      2600,
       signal,
     );
-    const results = data.data?.results || [];
+    const results = data.data?.results || data.results || [];
     const mapped: Track[] = [];
     for (const item of results) {
       const downloads = item.downloadUrl || [];
@@ -567,14 +592,17 @@ export async function searchSaavnFull(
         downloads[0]?.url ||
         downloads[0]?.link;
       if (!bestAudio) continue;
+      // Принудительно HTTPS, чтобы WebView2 на https://byazen.app не блокировал поток как Mixed Content!
+      const safeAudio = bestAudio.replace(/^http:\/\//i, 'https://');
 
       const imgs = item.image || [];
-      const bestImg =
+      const bestImg = (
         imgs[imgs.length - 1]?.url ||
         imgs[imgs.length - 1]?.link ||
         imgs[0]?.url ||
         imgs[0]?.link ||
-        '';
+        ''
+      ).replace(/^http:\/\//i, 'https://');
 
       const rawTitle = decodeHtmlEntities(item.name || item.title || 'Без названия');
       const rawArtist = decodeHtmlEntities(
@@ -591,7 +619,7 @@ export async function searchSaavnFull(
         artist: rawArtist,
         album: item.album?.name ? decodeHtmlEntities(item.album.name) : undefined,
         cover: bestImg || makeCover(`sv-${item.id}`, rawTitle, rawArtist),
-        src: bestAudio,
+        src: safeAudio,
         duration: dur,
         genre:
           overrideSource === 'spotify'
@@ -613,6 +641,60 @@ export async function searchSaavnFull(
   try {
     const list = await raceFirstSuccess(tasks);
     setCachedTracks(cacheKey, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+interface JamendoItem {
+  id?: string;
+  name?: string;
+  artist_name?: string;
+  album_name?: string;
+  album_image?: string;
+  image?: string;
+  audio?: string;
+  duration?: number;
+}
+
+export async function searchJamendoFull(
+  query: string,
+  signal?: AbortSignal,
+  overrideSource: SourceKind = 'audius',
+): Promise<Track[]> {
+  const q = query.trim() || 'electronic';
+  const cacheKey = `jamendo:${overrideSource}:${q.toLowerCase()}`;
+  const cached = getCachedTracks(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const data = await fetchJson<{ results?: JamendoItem[] }>(
+      `${JAMENDO_SEARCH}&namesearch=${encodeURIComponent(q)}`,
+      2600,
+      signal,
+    );
+    const list = (data.results || [])
+      .filter((t) => Boolean(t.audio) && asNumber(t.duration) > 35)
+      .map((t, idx) => {
+        const title = t.name || 'Без названия';
+        const artist = t.artist_name || 'Jamendo';
+        const img = (t.album_image || t.image || '').replace(/^http:\/\//i, 'https://');
+        return {
+          id: `${overrideSource}-jm-${t.id || idx}`,
+          title,
+          artist,
+          album: t.album_name,
+          cover: img || makeCover(`jm-${t.id || idx}`, title, artist),
+          src: (t.audio || '').replace(/^http:\/\//i, 'https://'),
+          duration: asNumber(t.duration),
+          genre: 'Полный MP3',
+          source: overrideSource,
+          preview: false,
+          streamQuery: `${artist} - ${title}`,
+        };
+      });
+    if (list.length) setCachedTracks(cacheKey, list);
     return list;
   } catch {
     return [];
@@ -885,6 +967,45 @@ export async function searchYouTubeTracks(
   return merged;
 }
 
+const COBALT_INSTANCES = [
+  'https://cobalt-api.kwiatekmiki.com',
+  'https://cobalt-backend.canine.tools',
+  'https://capi.3kh0.net',
+];
+
+async function postJson<T>(url: string, payload: unknown, timeout = 2600): Promise<T> {
+  const body = JSON.stringify(payload);
+  const browserPost = async (): Promise<T> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+    const nativePost = async (): Promise<T> => {
+      const raw = await window.byazenNativeHttp!('POST', url, body, 'application/json');
+      if (!raw) throw new Error('Empty native POST');
+      return JSON.parse(raw) as T;
+    };
+    return raceFirstSuccess([nativePost, browserPost]);
+  }
+  return browserPost();
+}
+
 export async function resolveYouTubeAudioStream(
   videoId: string,
   timeoutMs = 2400,
@@ -892,18 +1013,38 @@ export async function resolveYouTubeAudioStream(
   const cached = streamUrlCache.get(videoId);
   if (cached && Date.now() - cached.ts < 20 * 60 * 1000) return cached.url;
 
+  const cobaltTasks = COBALT_INSTANCES.map((base) => async (): Promise<string> => {
+    const data = await postJson<{ url?: string; status?: string }>(
+      `${base}/`,
+      {
+        url: `https://www.youtube.com/watch?v=${videoId}`,
+        downloadMode: 'audio',
+        audioFormat: 'mp3',
+      },
+      timeoutMs,
+    );
+    if (!data.url) throw new Error('No Cobalt tunnel url');
+    return data.url;
+  });
+
   const pipedStreamTasks = PIPED_INSTANCES.map((base) => async (): Promise<string> => {
     const data = await fetchJson<PipedStreamsResponse>(`${base}/streams/${videoId}`, timeoutMs);
     const streams = (data.audioStreams || []).filter((s) => Boolean(s.url));
     if (!streams.length) throw new Error('No audioStreams');
     streams.sort((a, b) => {
+      const aProxied = sIsProxied(a.url) ? 1 : 0;
+      const bProxied = sIsProxied(b.url) ? 1 : 0;
+      if (aProxied !== bProxied) return bProxied - aProxied;
       const aMp4 = (a.mimeType || '').includes('mp4') ? 1 : 0;
       const bMp4 = (b.mimeType || '').includes('mp4') ? 1 : 0;
       if (aMp4 !== bMp4) return bMp4 - aMp4;
       return asNumber(b.bitrate) - asNumber(a.bitrate);
     });
-    if (!streams[0].url) throw new Error('Empty URL');
-    return streams[0].url;
+    const best = streams[0].url;
+    if (!best) throw new Error('Empty URL');
+    // Отсекаем голые ссылки googlevideo.com (они заблокированы ТСПУ в РФ!), оставляя только живые прокси Piped
+    if (best.includes('googlevideo.com')) throw new Error('Direct googlevideo blocked');
+    return best;
   });
 
   const invidiousStreamTasks = INVIDIOUS_INSTANCES.map((base) => async (): Promise<string> => {
@@ -922,26 +1063,26 @@ export async function resolveYouTubeAudioStream(
       return asNumber(b.bitrate) - asNumber(a.bitrate);
     });
     const rawUrl = formats[0].url as string;
-    // Используем проксированный поток самого Invidious (?local=true), чтобы работать даже при блокировке googlevideo.com!
     if (rawUrl.startsWith('/')) {
       return `${base}${rawUrl}`;
     }
     if (rawUrl.includes('googlevideo.com/videoplayback')) {
-      const qIdx = rawUrl.indexOf('?');
-      if (qIdx >= 0) {
-        return `${base}/latest_version?id=${videoId}&itag=140&local=true`;
-      }
+      return `${base}/latest_version?id=${videoId}&itag=140&local=true`;
     }
     return rawUrl;
   });
 
   try {
-    const url = await raceFirstSuccess([...pipedStreamTasks, ...invidiousStreamTasks]);
+    const url = await raceFirstSuccess([...cobaltTasks, ...pipedStreamTasks, ...invidiousStreamTasks]);
     streamUrlCache.set(videoId, { ts: Date.now(), url });
     return url;
   } catch {
     return null;
   }
+}
+
+function sIsProxied(url?: string): boolean {
+  return Boolean(url && !url.includes('googlevideo.com'));
 }
 
 export type ResolvedStreamResult = {
@@ -1042,7 +1183,14 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
     return { url: match.src, duration: match.duration || track.duration, isPreview: false };
   });
 
-  // 4) Полные MP3 из Internet Archive
+  // 4) Полные MP3 из Jamendo (быстрый европейский CDN, отвечает за ~200 мс!)
+  tasks.push(async () => {
+    const jm = await searchJamendoFull(track.title || query);
+    if (!jm[0]?.src) throw new Error('No Jamendo match');
+    return { url: jm[0].src, duration: jm[0].duration || track.duration, isPreview: false };
+  });
+
+  // 5) Полные MP3 из Internet Archive
   tasks.push(async () => {
     const arch = await searchArchiveFull(query);
     if (!arch[0]?.src) throw new Error('No Archive match');
@@ -1105,6 +1253,14 @@ export function warmTopTracks(tracks: Track[], count = 8): void {
     if (!t.src || t.preview || t.src.startsWith('yt:')) {
       void resolveFullStreamForTrack(t).catch(() => {});
     }
+  }
+}
+
+export function invalidateCachedStream(track: Track): void {
+  const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
+  streamUrlCache.delete(`full:${query.toLowerCase()}`);
+  if (track.youtubeId) {
+    streamUrlCache.delete(track.youtubeId);
   }
 }
 
@@ -1369,10 +1525,10 @@ async function resolveSpotifyUrlTrack(url: string, signal?: AbortSignal): Promis
       artist,
       album: 'Dotify / Spotify',
       cover: oembed.thumbnail_url || makeCover(`sp-${trackId}`, title, artist),
-      src: previewUrl,
-      preview: Boolean(previewUrl),
+      src: undefined,
+      preview: false,
       duration,
-      genre: 'Dotify / Spotify · В плеере',
+      genre: 'Dotify / Spotify · Полный',
       source: 'spotify',
       streamQuery: `${artist} - ${title}`,
       externalUrl: `https://open.spotify.com/track/${trackId}`,
@@ -1542,11 +1698,12 @@ export async function searchAllFast(
   const q = stripServiceAliases(rawQuery).trim();
   if (!q) {
     let svChart: Track[] = [];
-    let ytChart: Track[] = [];
+    let audChart: Track[] = [];
+    let jmChart: Track[] = [];
     let dzChart: Track[] = [];
     const emitChart = () => {
       if (signal?.aborted) return [];
-      const merged = deduplicateTracks([svChart, ytChart, dzChart]);
+      const merged = deduplicateTracks([svChart, audChart, jmChart, dzChart]);
       if (merged.length) onPartial(merged);
       return merged;
     };
@@ -1555,8 +1712,12 @@ export async function searchAllFast(
         svChart = res;
         emitChart();
       }),
-      searchYouTube('popular music hits', signal).then((res) => {
-        ytChart = res.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+      searchAudius('phonk', signal).then((res) => {
+        audChart = res;
+        emitChart();
+      }),
+      searchJamendoFull('electronic', signal, 'spotify').then((res) => {
+        jmChart = res;
         emitChart();
       }),
       deezerChart(signal).then((res) => {
@@ -1583,7 +1744,7 @@ export async function searchAllFast(
     return sp;
   }
 
-  const buckets: Track[][] = [[], [], [], [], []];
+  const buckets: Track[][] = [[], [], [], [], [], []];
   const pushUpdate = () => {
     if (signal?.aborted) return;
     const merged = deduplicateTracks(buckets);
@@ -1595,20 +1756,24 @@ export async function searchAllFast(
       buckets[0] = res;
       pushUpdate();
     }),
-    searchYouTube(q, signal).then((res) => {
-      buckets[1] = res.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+    searchAudius(q, signal).then((res) => {
+      buckets[1] = res;
       pushUpdate();
     }),
-    searchAudius(q, signal).then((res) => {
+    searchJamendoFull(q, signal, 'audius').then((res) => {
       buckets[2] = res;
       pushUpdate();
     }),
+    searchYouTube(q, signal).then((res) => {
+      buckets[3] = res.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+      pushUpdate();
+    }),
     searchITunes(q, signal, 'RU', false).then((res) => {
-      buckets[3] = res;
+      buckets[4] = res;
       pushUpdate();
     }),
     searchDeezer(q, signal, false).then((res) => {
-      buckets[4] = res;
+      buckets[5] = res;
       pushUpdate();
     }),
   ]);

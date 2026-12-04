@@ -396,6 +396,39 @@ static std::string escape_json_string(const std::string &in) {
   return out;
 }
 
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
+#ifndef WINHTTP_OPTION_DECOMPRESSION
+#define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_DECOMPRESSION_FLAG_GZIP
+#define WINHTTP_DECOMPRESSION_FLAG_GZIP 0x00000001
+#define WINHTTP_DECOMPRESSION_FLAG_DEFLATE 0x00000002
+#endif
+
+static HINTERNET get_shared_winhttp_session() {
+  static HINTERNET s_session = []() {
+    HINTERNET h = WinHttpOpen(
+        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!h) {
+      h = WinHttpOpen(
+          L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (h) {
+      DWORD decompressFlags = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+      WinHttpSetOption(h, WINHTTP_OPTION_DECOMPRESSION, &decompressFlags, sizeof(decompressFlags));
+      DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+      WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+      WinHttpSetTimeouts(h, 1500, 1800, 2200, 2800);
+    }
+    return h;
+  }();
+  return s_session;
+}
+
 // Native WinHTTP client (bypasses browser CORS completely for full-length stream APIs!)
 static std::string winhttp_request(
     const std::string &methodStr,
@@ -419,16 +452,11 @@ static std::string winhttp_request(
   std::wstring fullPath = std::wstring(pathBuf) + std::wstring(extraBuf);
   if (fullPath.empty()) fullPath = L"/";
 
-  HINTERNET session = WinHttpOpen(
-      L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET session = get_shared_winhttp_session();
   if (!session) return "";
-
-  WinHttpSetTimeouts(session, 3000, 3500, 4000, 5000);
 
   HINTERNET connect = WinHttpConnect(session, hostBuf, uc.nPort, 0);
   if (!connect) {
-    WinHttpCloseHandle(session);
     return "";
   }
 
@@ -439,11 +467,17 @@ static std::string winhttp_request(
       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!req) {
     WinHttpCloseHandle(connect);
-    WinHttpCloseHandle(session);
     return "";
   }
+  DWORD decompressFlags = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+  DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_DECOMPRESSION, &decompressFlags, sizeof(decompressFlags));
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-  std::wstring headers = L"Accept: application/json, text/plain, */*\r\nAccept-Language: ru-RU,ru;q=0.9,en-US;q=0.8\r\n";
+  std::wstring headers =
+      L"Accept: application/json, text/plain, */*\r\n"
+      L"Accept-Encoding: gzip, deflate\r\n"
+      L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8\r\n";
   if (!contentTypeStr.empty()) {
     headers += L"Content-Type: " + webview::detail::widen_string(contentTypeStr) + L"\r\n";
   }
@@ -479,7 +513,6 @@ static std::string winhttp_request(
 
   WinHttpCloseHandle(req);
   WinHttpCloseHandle(connect);
-  WinHttpCloseHandle(session);
   return response;
 }
 

@@ -50,13 +50,14 @@ import { ytAudioEngine } from './lib/ytAudioEngine';
 import {
   deezerChart,
   detectSearchIntent,
-  resolveFullStreamForTrack,
+  invalidateCachedStream,
   resolveInstantStream,
   resolveYouTubeAudioStream,
   searchAllFast,
   searchAudius,
   searchDeezer,
   searchITunes,
+  searchJamendoFull,
   searchSaavnFull,
   searchSpotifyPlayable,
   searchVkCatalogPlayable,
@@ -454,17 +455,21 @@ export default function App() {
       if (current.duration > 0) setDuration((d) => (d > 0 ? d : current.duration));
       void ytAudioEngine.loadAndPlay(videoId, isPlaying).catch(() => {
         if (!isPlaying) return;
+        invalidateCachedStream(current);
         const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
         void Promise.allSettled([
-          resolveYouTubeAudioStream(videoId, 3500),
+          resolveYouTubeAudioStream(videoId, 2800),
           searchSaavnFull(query),
           searchAudius(query),
-        ]).then(([ytRes, svRes, auRes]) => {
+          searchJamendoFull(current.title || query),
+        ]).then(([ytRes, svRes, auRes, jmRes]) => {
           const directYt = ytRes.status === 'fulfilled' ? ytRes.value : null;
           const svList = svRes.status === 'fulfilled' ? svRes.value : [];
           const auList = auRes.status === 'fulfilled' ? auRes.value : [];
-          const altUrl = directYt || svList[0]?.src || auList[0]?.src;
-          const altDur = svList[0]?.duration || auList[0]?.duration || current.duration;
+          const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
+          const altUrl = directYt || svList[0]?.src || auList[0]?.src || jmList[0]?.src;
+          const altDur =
+            svList[0]?.duration || auList[0]?.duration || jmList[0]?.duration || current.duration;
           if (altUrl) {
             patchTrackStream(current.id, altUrl, altDur, videoId, false);
             setIsPlaying(true);
@@ -971,24 +976,28 @@ export default function App() {
         onError={() => {
           if (!current?.src || current.src.startsWith('yt:')) return;
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
-            void resolveInstantStream({ ...current, src: undefined, youtubeId: undefined }).then((backup) => {
-              if (backup?.url && backup.url !== current.src) {
-                patchTrackStream(
-                  current.id,
-                  backup.url,
-                  backup.duration,
-                  backup.youtubeId || current.youtubeId,
-                  false,
-                );
-                setIsPlaying(true);
-              } else if (current.youtubeId) {
-                patchTrackStream(
-                  current.id,
-                  `yt:${current.youtubeId}`,
-                  current.duration,
-                  current.youtubeId,
-                  false,
-                );
+            invalidateCachedStream(current);
+            const failedSrc = current.src;
+            const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
+            void Promise.allSettled([
+              searchSaavnFull(query),
+              searchAudius(query),
+              searchJamendoFull(current.title || query),
+              current.youtubeId ? resolveYouTubeAudioStream(current.youtubeId, 2600) : Promise.resolve(null),
+            ]).then(([svRes, auRes, jmRes, ytRes]) => {
+              const svList = svRes.status === 'fulfilled' ? svRes.value : [];
+              const auList = auRes.status === 'fulfilled' ? auRes.value : [];
+              const jmList = jmRes.status === 'fulfilled' ? jmRes.value : [];
+              const ytDirect = ytRes.status === 'fulfilled' ? ytRes.value : null;
+              const candidates = [
+                ytDirect,
+                ...svList.map((t) => t.src),
+                ...auList.map((t) => t.src),
+                ...jmList.map((t) => t.src),
+              ].filter((u): u is string => Boolean(u && u !== failedSrc));
+
+              if (candidates[0]) {
+                patchTrackStream(current.id, candidates[0], current.duration, current.youtubeId, false);
                 setIsPlaying(true);
               } else {
                 setIsPlaying(false);
