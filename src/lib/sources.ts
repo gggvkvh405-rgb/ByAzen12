@@ -1523,8 +1523,8 @@ export async function resolveYouTubeAudioStream(
     });
     const best = streams[0].url;
     if (!best) throw new Error('Empty URL');
-    // Отсекаем голые ссылки googlevideo.com (они заблокированы ТСПУ в РФ!), оставляя только живые прокси Piped
-    if (best.includes('googlevideo.com')) throw new Error('Direct googlevideo blocked');
+    // googlevideo разрешён: ТСПУ максимум замедляет видео, звук 128–160 Кбит/с проходит.
+    // Отбраковывать нельзя — иначе для подпольных треков (madk1d и т.п.) не останется ни одного источника.
     return best;
   });
 
@@ -1547,9 +1547,7 @@ export async function resolveYouTubeAudioStream(
     if (rawUrl.startsWith('/')) {
       return `${base}${rawUrl}`;
     }
-    if (rawUrl.includes('googlevideo.com/videoplayback')) {
-      return `${base}/latest_version?id=${videoId}&itag=140&local=true`;
-    }
+    // Подписанные googlevideo-ссылки (adaptiveFormats) — полный поток; local=true оставляем фолбэком окна ошибки
     return rawUrl;
   });
 
