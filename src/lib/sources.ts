@@ -1,5 +1,6 @@
 import type { OnlineSource, SourceKind, Track, YouTubeItem } from './types';
 import { makeCover } from './cover';
+import { isLikelyAudioUrl, nativeAudioDownload } from './downloads';
 
 const DEEZER = 'https://api.deezer.com';
 const ITUNES = 'https://itunes.apple.com/search';
@@ -1024,6 +1025,14 @@ export async function searchHitmoFull(
 const hitmoResolveCache = new Map<string, { ts: number; url: string }>();
 const HITMO_RESOLVE_TTL_MS = 45 * 60 * 1000;
 
+/**
+ * Разрешает конечную ссылку на аудио для промежуточных адресов Hitmo (/get/music|cuts/...),
+ * которые без Referer отдают HTML-страницу песни вместо MP3.
+ * Порядок попыток:
+ *   1) нативный WinHTTP «resolve» (Range 0-0 + Referer) → конечный CDN-URL (мгновенное стримирование);
+ *   2) нативный WinHTTP «audio» (полное тело с Referer) → blob URL (гарантированное воспроизведение);
+ *   3) браузер: same-origin прокси /__hitmo__?u=... (vite preview) с нужным Referer.
+ */
 export async function resolveHitmoStreamUrl(rawUrl: string): Promise<string | null> {
   const url = (rawUrl || '').trim();
   if (!url) return null;
@@ -1032,30 +1041,51 @@ export async function resolveHitmoStreamUrl(rawUrl: string): Promise<string | nu
   const cached = hitmoResolveCache.get(url);
   if (cached && Date.now() - cached.ts < HITMO_RESOLVE_TTL_MS) return cached.url;
 
+  let referer = 'https://ru.hitmox.com/';
+  try {
+    referer = `${new URL(url).origin}/`;
+  } catch {
+    /* дефолтное зеркало */
+  }
+
   if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
-    let referer = 'https://ru.hitmox.com/';
-    try {
-      referer = `${new URL(url).origin}/`;
-    } catch {
-      /* дефолтное зеркало */
-    }
+    // 1) Быстрый путь — конечный CDN-адрес после редиректов
     try {
       const raw = await window.byazenNativeHttp('GET', url, '', '', referer, 'resolve');
       if (raw) {
         const parsed = JSON.parse(raw) as { finalUrl?: string; status?: number; contentType?: string };
-        if (parsed && typeof parsed.finalUrl === 'string' && /^https:\/\//i.test(parsed.finalUrl)) {
-          hitmoResolveCache.set(url, { ts: Date.now(), url: parsed.finalUrl });
-          return parsed.finalUrl;
+        const finalUrl = (parsed?.finalUrl || '').trim();
+        const status = asNumber(parsed?.status);
+        const finalOk =
+          Boolean(finalUrl) &&
+          /^https:\/\//i.test(finalUrl) &&
+          !isHitmoStreamUrl(finalUrl) &&
+          isLikelyAudioUrl(finalUrl, parsed?.contentType) &&
+          (status === 0 || status === 200 || status === 206);
+        if (finalOk) {
+          hitmoResolveCache.set(url, { ts: Date.now(), url: finalUrl });
+          return finalUrl;
         }
       }
     } catch {
-      /* ниже фолбэк на прямой URL */
+      /* идём к полному скачиванию */
+    }
+    // 2) Гарантированный путь — скачиваем тело через WinHTTP с Referer
+    const blob = await nativeAudioDownload(url, referer);
+    if (blob) {
+      hitmoResolveCache.set(url, { ts: Date.now(), url: blob });
+      return blob;
     }
     return null;
   }
 
-  // Браузер/превью: отдаём промежуточный URL — <audio> загрузит его напрямую
-  hitmoResolveCache.set(url, { ts: Date.now(), url });
+  // 3) Обычный браузер: same-origin прокси с Referer (vite preview отдаёт /__hitmo__?u=...)
+  if (typeof window !== 'undefined') {
+    const proxied = `/__hitmo__?u=${encodeURIComponent(url)}`;
+    hitmoResolveCache.set(url, { ts: Date.now(), url: proxied });
+    return proxied;
+  }
+
   return url;
 }
 

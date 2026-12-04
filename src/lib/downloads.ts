@@ -24,6 +24,7 @@ declare global {
       referer?: string,
       resolveMode?: string,
     ) => Promise<string>;
+    byazenNativeAudio?: (url: string, referer?: string) => Promise<string>;
   }
 }
 
@@ -54,7 +55,50 @@ export function openExternalUrl(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-// Снимок исходного документа (включая singlefile-скрипты и стили) до монтирования React.
+export function isLikelyAudioUrl(_url: string, contentType?: string): boolean {
+  const ct = (contentType || '').toLowerCase();
+  if (!ct) return true;
+  if (ct.includes('text/html')) return false;
+  return ct.startsWith('audio') || ct.includes('mpeg') || ct.includes('octet-stream') || ct.includes('binary');
+}
+
+const nativeAudioCache = new Map<string, string>();
+
+/**
+ * Гарантированная загрузка MP3 через нативный WinHTTP с Referer → blob URL.
+ * Работает даже тогда, когда CDN отдаёт файл только с правильным Referer,
+ * а <audio> его выставить не может.
+ */
+export async function nativeAudioDownload(url: string, referer?: string): Promise<string | null> {
+  if (typeof window === 'undefined' || typeof window.byazenNativeAudio !== 'function') return null;
+  const hit = nativeAudioCache.get(url);
+  if (hit) return hit;
+  let ref = referer;
+  if (!ref) {
+    try {
+      ref = `${new URL(url).origin}/`;
+    } catch {
+      ref = 'https://ru.hitmox.com/';
+    }
+  }
+  try {
+    const b64 = await window.byazenNativeAudio(url, ref);
+    if (!b64 || b64.length < 64) return null;
+    const bytes = atob(b64);
+    const size = bytes.length;
+    const buffer = new Uint8Array(size);
+    for (let i = 0; i < size; i += 1) buffer[i] = bytes.charCodeAt(i);
+    // Отсекаем случайные HTML-страницы вместо MP3 (начинаются с '<' или "<!")
+    const head = String.fromCharCode(buffer[0] || 0, buffer[1] || 0, buffer[2] || 0);
+    if (head.startsWith('<')) return null;
+    const blob = new Blob([buffer], { type: 'audio/mpeg' });
+    const objUrl = URL.createObjectURL(blob);
+    nativeAudioCache.set(url, objUrl);
+    return objUrl;
+  } catch {
+    return null;
+  }
+}
 const INITIAL_HTML_SNAPSHOT = `<!doctype html>\n${document.documentElement.outerHTML}`;
 
 export function hasEmbeddedExe(): boolean {

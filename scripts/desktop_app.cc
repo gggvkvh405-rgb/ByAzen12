@@ -295,6 +295,123 @@ static bool write_user_saved_file(const wchar_t *path, const unsigned char *data
   return ok && written == size;
 }
 
+// Базовый base64 для нативного аудио-моста (MP3 → base64 → blob URL в <audio>)
+static const char kBase64Alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static std::string base64_encode(const unsigned char *data, size_t size) {
+  std::string out;
+  out.reserve(((size + 2) / 3) * 4);
+  for (size_t i = 0; i < size; i += 3) {
+    unsigned int octetA = data[i];
+    unsigned int octetB = (i + 1 < size) ? data[i + 1] : 0;
+    unsigned int octetC = (i + 2 < size) ? data[i + 2] : 0;
+    unsigned int triple = (octetA << 16) | (octetB << 8) | octetC;
+    out.push_back(kBase64Alphabet[(triple >> 18) & 0x3F]);
+    out.push_back(kBase64Alphabet[(triple >> 12) & 0x3F]);
+    out.push_back((i + 1 < size) ? kBase64Alphabet[(triple >> 6) & 0x3F] : '=');
+    out.push_back((i + 2 < size) ? kBase64Alphabet[triple & 0x3F] : '=');
+  }
+  return out;
+}
+
+// Отдельная сессия для аудио: сырые байты (без gzip), длинный таймаут приёма
+static HINTERNET get_audio_winhttp_session() {
+  static HINTERNET s_session = []() {
+    HINTERNET h = WinHttpOpen(
+        L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!h) {
+      h = WinHttpOpen(
+          L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    if (h) {
+      DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+      WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+      // connect 2.5s / send 2.5s / receive-headers 3s / receive-body 25s (альбомные MP3)
+      WinHttpSetTimeouts(h, 2500, 2500, 3000, 25000);
+    }
+    return h;
+  }();
+  return s_session;
+}
+
+// Скачивает полное тело файла (до 24 МБ) с Referer — для промежуточных ссылок Hitmo,
+// которые без Referer отдают HTML-страницу песни вместо MP3.
+static std::string winhttp_download_binary(const std::string &urlStr, const std::string &refererStr) {
+  std::wstring wurl = webview::detail::widen_string(urlStr);
+  URL_COMPONENTS uc = {};
+  uc.dwStructSize = sizeof(uc);
+  wchar_t hostBuf[256] = {};
+  wchar_t pathBuf[2048] = {};
+  wchar_t extraBuf[4096] = {};
+  uc.lpszHostName = hostBuf;
+  uc.dwHostNameLength = 255;
+  uc.lpszUrlPath = pathBuf;
+  uc.dwUrlPathLength = 2047;
+  uc.lpszExtraInfo = extraBuf;
+  uc.dwExtraInfoLength = 4095;
+  if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return "";
+
+  std::wstring fullPath = std::wstring(pathBuf) + std::wstring(extraBuf);
+  if (fullPath.empty()) fullPath = L"/";
+
+  HINTERNET session = get_audio_winhttp_session();
+  if (!session) return "";
+
+  HINTERNET connect = WinHttpConnect(session, hostBuf, uc.nPort, 0);
+  if (!connect) return "";
+
+  DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+  HINTERNET req = WinHttpOpenRequest(
+      connect, L"GET", fullPath.c_str(), nullptr,
+      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!req) {
+    WinHttpCloseHandle(connect);
+    return "";
+  }
+  DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+  WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+
+  std::wstring headers =
+      L"Accept: audio/mpeg,audio/*;q=0.9,*/*;q=0.8\r\n"
+      L"Accept-Encoding: identity\r\n"
+      L"Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8\r\n";
+  if (!refererStr.empty()) {
+    headers += L"Referer: " + webview::detail::widen_string(refererStr) + L"\r\n";
+  }
+
+  std::string response;
+  BOOL sent = WinHttpSendRequest(req, headers.c_str(), static_cast<DWORD>(-1L),
+                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+  if (sent && WinHttpReceiveResponse(req, nullptr)) {
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    if (statusCode >= 200 && statusCode < 400) {
+      const size_t kMaxBytes = 24u * 1024u * 1024u;
+      DWORD avail = 0;
+      while (WinHttpQueryDataAvailable(req, &avail) && avail > 0 && response.size() < kMaxBytes) {
+        size_t cur = response.size();
+        response.resize(cur + avail);
+        DWORD readBytes = 0;
+        if (WinHttpReadData(req, &response[cur], avail, &readBytes)) {
+          response.resize(cur + readBytes);
+        } else {
+          response.resize(cur);
+          break;
+        }
+      }
+    }
+  }
+
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(connect);
+  return response;
+}
+
 static void apply_monochrome_window_chrome(HINSTANCE instance, HWND hwnd) {
   if (!hwnd) return;
 
@@ -579,6 +696,18 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     }
 
     app.init("window.__BYAZEN_DESKTOP__ = true;");
+
+    app.bind("byazenNativeAudio", [&app](const std::string &id, const std::string &req, void *) {
+      std::thread([&app, id, req]() {
+        std::string url = webview::detail::json_parse(req, "", 0);
+        std::string referer = webview::detail::json_parse(req, "", 1);
+        std::string bytes = url.empty() ? std::string() : winhttp_download_binary(url, referer);
+        std::string b64 = bytes.empty()
+                              ? std::string()
+                              : base64_encode(reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size());
+        app.resolve(id, 0, escape_json_string(b64));
+      }).detach();
+    }, nullptr);
 
     app.bind(
         "byazenNativeHttp",

@@ -59,6 +59,7 @@ import {
   searchDeezer,
   searchHitmoFull,
   searchITunes,
+  isHitmoStreamUrl,
   searchJamendoFull,
   searchSaavnFull,
   searchSpotifyPlayable,
@@ -250,7 +251,8 @@ export default function App() {
       }
 
       // 1) Если у трека уже есть ПРЯМОЙ полный поток (Saavn 320k, Audius, локальный файл или синтезатор) — включаем МГНОВЕННО за 0 мс!
-      if (!track.preview && track.src && !track.src.startsWith('yt:')) {
+      // Промежуточные ссылки Hitmo (/get/...) так включать нельзя: без Referer Hitmo отдаёт HTML-страницу.
+      if (!track.preview && track.src && !track.src.startsWith('yt:') && !isHitmoStreamUrl(track.src)) {
         setQueue(list);
         const nextIndex = list.findIndex((t) => t.id === track.id);
         setIndex(nextIndex >= 0 ? nextIndex : 0);
