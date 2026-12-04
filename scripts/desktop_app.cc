@@ -553,6 +553,33 @@ static HRESULT stream_respond(ICoreWebView2Environment *env, ICoreWebView2WebRes
   return hr;
 }
 
+// Origin ("https://host") от полного URL
+static std::string url_origin(const std::string &urlStr) {
+  size_t schemeEnd = urlStr.find("://");
+  if (schemeEnd == std::string::npos) return urlStr;
+  size_t hostStart = schemeEnd + 3;
+  size_t pathStart = urlStr.find('/', hostStart);
+  if (pathStart == std::string::npos) pathStart = urlStr.size();
+  return urlStr.substr(0, pathStart);
+}
+
+// Кандидаты-зеркала Hitmo с тем же /get/...: часть (.org/.com/.me) фильтруется ТСПУ,
+// поэтому воркер пробует все живые зеркала по очереди, пока кто-то не отдаст MP3.
+static std::vector<std::string> hitmo_candidates(const std::string &url) {
+  const std::string origin = url_origin(url);
+  const std::string host = origin.substr(origin.find("://") + 3);
+  if (host.find("hitmo") == std::string::npos) return {url};  // CDN/прочее — только как есть
+  std::string path = url.substr(origin.size());
+  if (path.empty()) path = "/";
+  static const char *kMirrors[] = {"https://ru.hitmox.net", "https://ru.hitmox.com", "https://eu.hitmoz.com",
+                                   "https://ru.hitmox.org", "https://hitmox.net", "https://hitmo.me"};
+  std::vector<std::string> out;
+  out.reserve(7);
+  for (const char *m : kMirrors) out.emplace_back(std::string(m) + path);
+  out.push_back(url);
+  return out;
+}
+
 // Если 206 пришёл без Content-Range, синтезируем (RFC 7233 разрешает bytes A-B/*)
 static std::string synth_content_range(const std::string &rangeSpec, size_t bodySize) {
   long long rs = 0, re = 0;
@@ -583,7 +610,11 @@ static void finalize_stream_outcome(StreamOutcome *out) {
 
 // Рабочий поток: ТОЛЬКО WinHTTP, без COM (COM трогаем на UI-потоке)
 static void fetch_stream_background(StreamOutcome *out) {
-  AudioFetchResult res = winhttp_fetch_audio(out->target, out->referer, out->rangeSpec);
+  AudioFetchResult res;
+  for (const std::string &candidate : hitmo_candidates(out->target)) {
+    res = winhttp_fetch_audio(candidate, url_origin(candidate) + "/", out->rangeSpec);
+    if (res.ok) break;
+  }
   out->body.assign(res.body.begin(), res.body.end());
   if (res.ok) {
     out->ok = true;

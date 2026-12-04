@@ -767,13 +767,41 @@ export async function searchArchiveFull(
  */
 const HITMO_API = 'https://bakha.me/hitmoz';
 const HITMO_MIRRORS = [
-  'https://ru.hitmox.com',
   'https://ru.hitmox.net',
+  'https://ru.hitmox.com',
   'https://eu.hitmoz.com',
   'https://ru.hitmox.org',
   'https://hitmo.me',
   'https://hitmox.net',
 ];
+// Живое зеркало: .org/.com/.me фильтруются ТСПУ у части провайдеров РФ, поэтому все
+// ссылки на аудио нормализуем на ru.hitmox.net — путь /get/... на всех зеркалах одинаковый.
+const HITMO_PREFERRED_MIRROR = 'https://ru.hitmox.net';
+const HITMO_MIRROR_HOSTS = new Set([
+  'ru.hitmox.com',
+  'ru.hitmox.net',
+  'eu.hitmoz.com',
+  'ru.hitmox.org',
+  'hitmox.net',
+  'hitmo.me',
+  'hitmo.org',
+  'hitmo.com',
+  'hitmox.org',
+  'hitmoz.com',
+]);
+
+/** Переписывает любой известный hitmo-хост на живое зеркало (ru.hitmox.net). */
+function rewriteHitmoMirrorUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    if (HITMO_MIRROR_HOSTS.has(u.hostname.toLowerCase())) {
+      return `${HITMO_PREFERRED_MIRROR}${u.pathname}${u.search}`;
+    }
+    return url;
+  } catch {
+    return url;
+  }
+}
 
 interface HitmoSong {
   id?: string | number;
@@ -807,7 +835,7 @@ function parseClock(value?: string): number {
 function absoluteHitmoUrl(url: string | undefined, mirror = HITMO_MIRRORS[0]): string | null {
   if (!url) return null;
   try {
-    return new URL(url, mirror).toString().replace(/^http:\/\//i, 'https://');
+    return rewriteHitmoMirrorUrl(new URL(url, mirror).toString().replace(/^http:\/\//i, 'https://'));
   } catch {
     return null;
   }
