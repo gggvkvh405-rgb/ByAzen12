@@ -92,10 +92,13 @@ class HiddenYouTubeAudioEngine {
     }
     return new Promise<void>((resolve, reject) => {
       const existing = document.getElementById('byazen-yt-iframe-api') as HTMLScriptElement | null;
+      if (existing && !window.YT) {
+        existing.remove();
+      }
       const prevReady = window.onYouTubeIframeAPIReady;
       const timeout = window.setTimeout(() => {
         reject(new Error('YT IFrame API load timeout'));
-      }, 8000);
+      }, 4000);
 
       window.onYouTubeIframeAPIReady = () => {
         window.clearTimeout(timeout);
@@ -103,20 +106,16 @@ class HiddenYouTubeAudioEngine {
         resolve();
       };
 
-      if (!existing) {
-        const tag = document.createElement('script');
-        tag.id = 'byazen-yt-iframe-api';
-        tag.src = 'https://www.youtube.com/iframe_api';
-        tag.async = true;
-        tag.onerror = () => {
-          window.clearTimeout(timeout);
-          reject(new Error('YT IFrame API script error'));
-        };
-        document.head.appendChild(tag);
-      } else if (window.YT && typeof window.YT.Player === 'function') {
+      const tag = document.createElement('script');
+      tag.id = 'byazen-yt-iframe-api';
+      tag.src = 'https://www.youtube.com/iframe_api';
+      tag.async = true;
+      tag.onerror = () => {
         window.clearTimeout(timeout);
-        resolve();
-      }
+        tag.remove();
+        reject(new Error('YT IFrame API script error'));
+      };
+      document.head.appendChild(tag);
     });
   }
 
@@ -128,11 +127,9 @@ class HiddenYouTubeAudioEngine {
       host.setAttribute('aria-hidden', 'true');
       host.style.cssText =
         'position:fixed;left:-9999px;bottom:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;z-index:-1;';
-      const inner = document.createElement('div');
-      inner.id = 'byazen-hidden-yt-player';
-      host.appendChild(inner);
       document.body.appendChild(host);
     }
+    host.innerHTML = '<div id="byazen-hidden-yt-player"></div>';
     return document.getElementById('byazen-hidden-yt-player') || host;
   }
 
@@ -140,77 +137,82 @@ class HiddenYouTubeAudioEngine {
     if (this.player) return Promise.resolve(this.player);
     if (this.readyPromise) return this.readyPromise;
 
-    this.readyPromise = this.loadScript().then(
-      () =>
-        new Promise<YTPlayerInstance>((resolve, reject) => {
-          if (!window.YT || typeof window.YT.Player !== 'function') {
-            this.readyPromise = null;
-            reject(new Error('YT.Player unavailable'));
-            return;
-          }
-          const targetEl = this.ensureContainer();
-          const origin =
-            typeof window !== 'undefined' && window.location.origin.startsWith('http')
-              ? window.location.origin
-              : 'https://byazen.app';
+    this.readyPromise = this.loadScript()
+      .then(
+        () =>
+          new Promise<YTPlayerInstance>((resolve, reject) => {
+            if (!window.YT || typeof window.YT.Player !== 'function') {
+              this.readyPromise = null;
+              reject(new Error('YT.Player unavailable'));
+              return;
+            }
+            const targetEl = this.ensureContainer();
+            const origin =
+              typeof window !== 'undefined' && window.location.origin.startsWith('http')
+                ? window.location.origin
+                : 'https://byazen.app';
 
-          const initTimer = window.setTimeout(() => {
-            this.readyPromise = null;
-            reject(new Error('YT.Player onReady timeout'));
-          }, 8000);
+            const initTimer = window.setTimeout(() => {
+              this.readyPromise = null;
+              reject(new Error('YT.Player onReady timeout'));
+            }, 4500);
 
-          const instance = new window.YT.Player(targetEl, {
-            width: 1,
-            height: 1,
-            host: 'https://www.youtube.com',
-            playerVars: {
-              autoplay: 0,
-              controls: 0,
-              disablekb: 1,
-              fs: 0,
-              iv_load_policy: 3,
-              modestbranding: 1,
-              playsinline: 1,
-              rel: 0,
-              origin,
-            },
-            events: {
-              onReady: (ev) => {
-                window.clearTimeout(initTimer);
-                this.player = ev.target;
-                this.applyAudioParams();
-                resolve(ev.target);
+            const instance = new window.YT.Player(targetEl, {
+              width: 1,
+              height: 1,
+              host: 'https://www.youtube.com',
+              playerVars: {
+                autoplay: 0,
+                controls: 0,
+                disablekb: 1,
+                fs: 0,
+                iv_load_policy: 3,
+                modestbranding: 1,
+                playsinline: 1,
+                rel: 0,
+                origin,
               },
-              onStateChange: (ev) => {
-                // 0 = ENDED, 1 = PLAYING, 2 = PAUSED
-                if (ev.data === 1) {
-                  const dur = this.getDuration();
-                  if (dur > 0) this.callbacks?.onDurationChange(dur);
-                  this.callbacks?.onPlaying?.();
-                  this.startProgressLoop();
-                  if (!this.desiredPlaying) {
-                    try {
-                      ev.target.pauseVideo();
-                    } catch {
-                      /* ignore */
+              events: {
+                onReady: (ev) => {
+                  window.clearTimeout(initTimer);
+                  this.player = ev.target;
+                  this.applyAudioParams();
+                  resolve(ev.target);
+                },
+                onStateChange: (ev) => {
+                  if (ev.data === 1) {
+                    const dur = this.getDuration();
+                    if (dur > 0) this.callbacks?.onDurationChange(dur);
+                    this.callbacks?.onPlaying?.();
+                    this.startProgressLoop();
+                    if (!this.desiredPlaying) {
+                      try {
+                        ev.target.pauseVideo();
+                      } catch {
+                        /* ignore */
+                      }
                     }
+                  } else if (ev.data === 0) {
+                    this.stopProgressLoop();
+                    this.callbacks?.onEnded();
+                  } else if (ev.data === 2) {
+                    this.emitProgressOnce();
                   }
-                } else if (ev.data === 0) {
+                },
+                onError: (ev) => {
                   this.stopProgressLoop();
-                  this.callbacks?.onEnded();
-                } else if (ev.data === 2) {
-                  this.emitProgressOnce();
-                }
+                  this.callbacks?.onError(ev.data);
+                },
               },
-              onError: (ev) => {
-                this.stopProgressLoop();
-                this.callbacks?.onError(ev.data);
-              },
-            },
-          });
-          void instance;
-        }),
-    );
+            });
+            void instance;
+          }),
+      )
+      .catch((err) => {
+        // ВАЖНО: сбрасываем закэшированный промис ошибки, чтобы при недоступности www.youtube.com не залипал отказ!
+        this.readyPromise = null;
+        throw err;
+      });
 
     return this.readyPromise;
   }

@@ -52,10 +52,12 @@ import {
   detectSearchIntent,
   resolveFullStreamForTrack,
   resolveInstantStream,
+  resolveYouTubeAudioStream,
   searchAllFast,
   searchAudius,
   searchDeezer,
   searchITunes,
+  searchSaavnFull,
   searchSpotifyPlayable,
   searchVkCatalogPlayable,
   searchYandexMusic,
@@ -211,12 +213,6 @@ export default function App() {
 
   const isYtTrack = Boolean(current?.src?.startsWith('yt:'));
 
-  // Заранее прогреваем скрытый фоновый аудио-движок YouTube IFrame API при старте плеера,
-  // чтобы при клике на любой трек музыка включалась МГНОВЕННО (за 0 мс ожидания)!
-  useEffect(() => {
-    ytAudioEngine.warmup();
-  }, []);
-
   // Безопасно обновляем поток на прямой 320kbps ТОЛЬКО когда трек не играет, чтобы не рвать уже звучащую песню!
   const upgradeStreamQuietly = useCallback(
     (trackId: string, url: string, fullDuration?: number, ytId?: string) => {
@@ -236,39 +232,24 @@ export default function App() {
 
   const playTrack = useCallback(
     (track: Track, list: Track[]) => {
-      if (current?.id === track.id && queue === list && (track.src || track.youtubeId)) {
+      if (current?.id === track.id && queue === list && track.src) {
         setIsPlaying((p) => !p);
         return;
       }
 
-      // 1) Если у трека уже есть полный поток ИЛИ youtubeId — включаем МГНОВЕННО за 0 мс без ожидания!
-      const instantSrc = !track.preview && track.src ? track.src : track.youtubeId ? `yt:${track.youtubeId}` : '';
-      if (instantSrc) {
-        const readyTrack: Track =
-          track.src === instantSrc ? track : { ...track, src: instantSrc, preview: false };
-        const updatedList =
-          track.src === instantSrc ? list : list.map((t) => (t.id === track.id ? readyTrack : t));
-        if (track.src !== instantSrc) {
-          patchTrackStream(track.id, instantSrc, track.duration, track.youtubeId, false);
-        }
-        setQueue(updatedList);
-        const nextIndex = updatedList.findIndex((t) => t.id === track.id);
+      // 1) Если у трека уже есть ПРЯМОЙ полный поток (Saavn 320k, Audius, локальный файл или синтезатор) — включаем МГНОВЕННО за 0 мс!
+      if (!track.preview && track.src && !track.src.startsWith('yt:')) {
+        setQueue(list);
+        const nextIndex = list.findIndex((t) => t.id === track.id);
         setIndex(nextIndex >= 0 ? nextIndex : 0);
         setCurrentTime(0);
-        if (readyTrack.duration > 0) setDuration(readyTrack.duration);
+        if (track.duration > 0) setDuration(track.duration);
         setIsPlaying(true);
-
-        if (instantSrc.startsWith('yt:')) {
-          void resolveFullStreamForTrack(readyTrack).then((resolved) => {
-            if (resolved?.url && !resolved.url.startsWith('yt:')) {
-              upgradeStreamQuietly(track.id, resolved.url, resolved.duration, resolved.youtubeId);
-            }
-          });
-        }
         return;
       }
 
-      // 2) Иначе гонка полных потоков (Saavn 320k + YouTube Audio Engine + Piped + Invidious + Audius)
+      // 2) Параллельная гонка ПРЯМЫХ полных потоков (Saavn 320k + Invidious/Piped proxy + Audius + Archive),
+      // чтобы работать мгновенно и без ошибок даже при блокировке самого www.youtube.com!
       setResolvingTrackId(track.id);
       void resolveInstantStream(track, (full) => {
         if (full.url && !full.url.startsWith('yt:')) {
@@ -295,7 +276,7 @@ export default function App() {
           return;
         }
 
-        flash('Аудиопоток этой записи сейчас недоступен — выберите соседнюю версию трека в списке.');
+        flash('Этот аудиопоток сейчас недоступен — выберите соседнюю версию трека в списке.');
       });
     },
     [current?.id, flash, patchTrackStream, queue, upgradeStreamQuietly],
@@ -464,17 +445,34 @@ export default function App() {
       return;
     }
 
-    // Ветка 1: полный трек через невидимый фоновый движок YouTube (`yt:<videoId>`)
+    // Ветка 1: полный трек через невидимый фоновый движок (`yt:<videoId>`).
+    // Если www.youtube.com заблокирован провайдером — тихо переключаемся на прямой поток Saavn 320k / Piped / Audius без ошибки про YouTube!
     if (current.src.startsWith('yt:')) {
       if (!audio.paused) audio.pause();
       audio.removeAttribute('src');
       const videoId = current.src.slice(3);
       if (current.duration > 0) setDuration((d) => (d > 0 ? d : current.duration));
       void ytAudioEngine.loadAndPlay(videoId, isPlaying).catch(() => {
-        if (isPlaying) {
-          setIsPlaying(false);
-          flash('Не удалось запустить фоновый поток YouTube. Выберите соседний трек.');
-        }
+        if (!isPlaying) return;
+        const query = (current.streamQuery || `${current.artist} - ${current.title}`).trim();
+        void Promise.allSettled([
+          resolveYouTubeAudioStream(videoId, 3500),
+          searchSaavnFull(query),
+          searchAudius(query),
+        ]).then(([ytRes, svRes, auRes]) => {
+          const directYt = ytRes.status === 'fulfilled' ? ytRes.value : null;
+          const svList = svRes.status === 'fulfilled' ? svRes.value : [];
+          const auList = auRes.status === 'fulfilled' ? auRes.value : [];
+          const altUrl = directYt || svList[0]?.src || auList[0]?.src;
+          const altDur = svList[0]?.duration || auList[0]?.duration || current.duration;
+          if (altUrl) {
+            patchTrackStream(current.id, altUrl, altDur, videoId, false);
+            setIsPlaying(true);
+          } else {
+            setIsPlaying(false);
+            flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
+          }
+        });
       });
       return;
     }
@@ -492,13 +490,7 @@ export default function App() {
     }
     if (isPlaying) {
       void audio.play().catch(() => {
-        // Если прямой поток заблокирован CORS в браузере и есть youtubeId — мгновенно переключаем на фоновый движок!
-        if (current.youtubeId) {
-          patchTrackStream(current.id, `yt:${current.youtubeId}`, current.duration, current.youtubeId, false);
-          return;
-        }
         setIsPlaying(false);
-        flash('Нажмите кнопку Play ещё раз или выберите другой трек.');
       });
     } else {
       audio.pause();
@@ -690,7 +682,9 @@ export default function App() {
       let autoStarted = false;
       const triggerAutoPlayIfNeeded = (list: Track[]) => {
         if (!autoPlayFirst || autoStarted || !list.length) return;
-        const instantCandidate = list.find((t) => Boolean(t.src || t.youtubeId)) || list[0];
+        // Приоритет №1: трек с уже готовым прямым 320k потоком (включается за 0 мс и не зависит от блокировки YouTube!)
+        const directReady = list.find((t) => Boolean(t.src && !t.src.startsWith('yt:')));
+        const instantCandidate = directReady || list[0];
         if (instantCandidate) {
           autoStarted = true;
           playTrack(instantCandidate, list);
@@ -977,30 +971,28 @@ export default function App() {
         onError={() => {
           if (!current?.src || current.src.startsWith('yt:')) return;
           if (!current.src.startsWith('synth:') && !current.src.startsWith('blob:')) {
-            if (current.youtubeId) {
-              patchTrackStream(
-                current.id,
-                `yt:${current.youtubeId}`,
-                current.duration,
-                current.youtubeId,
-                false,
-              );
-              setIsPlaying(true);
-              return;
-            }
-            void resolveInstantStream({ ...current, src: undefined }).then((backup) => {
+            void resolveInstantStream({ ...current, src: undefined, youtubeId: undefined }).then((backup) => {
               if (backup?.url && backup.url !== current.src) {
                 patchTrackStream(
                   current.id,
                   backup.url,
                   backup.duration,
-                  backup.youtubeId,
+                  backup.youtubeId || current.youtubeId,
+                  false,
+                );
+                setIsPlaying(true);
+              } else if (current.youtubeId) {
+                patchTrackStream(
+                  current.id,
+                  `yt:${current.youtubeId}`,
+                  current.duration,
+                  current.youtubeId,
                   false,
                 );
                 setIsPlaying(true);
               } else {
                 setIsPlaying(false);
-                flash('Этот аудиопоток временно недоступен — выберите соседнюю версию трека.');
+                flash('Поток этой записи временно недоступен — выберите соседнюю версию трека в списке.');
               }
             });
             return;

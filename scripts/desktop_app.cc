@@ -407,11 +407,17 @@ static std::string winhttp_request(
   uc.dwStructSize = sizeof(uc);
   wchar_t hostBuf[256] = {};
   wchar_t pathBuf[2048] = {};
+  wchar_t extraBuf[4096] = {};
   uc.lpszHostName = hostBuf;
   uc.dwHostNameLength = 255;
   uc.lpszUrlPath = pathBuf;
   uc.dwUrlPathLength = 2047;
+  uc.lpszExtraInfo = extraBuf;
+  uc.dwExtraInfoLength = 4095;
   if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return "";
+
+  std::wstring fullPath = std::wstring(pathBuf) + std::wstring(extraBuf);
+  if (fullPath.empty()) fullPath = L"/";
 
   HINTERNET session = WinHttpOpen(
       L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -429,7 +435,7 @@ static std::string winhttp_request(
   std::wstring wmethod = webview::detail::widen_string(methodStr.empty() ? "GET" : methodStr);
   DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
   HINTERNET req = WinHttpOpenRequest(
-      connect, wmethod.c_str(), pathBuf, nullptr,
+      connect, wmethod.c_str(), fullPath.c_str(), nullptr,
       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!req) {
     WinHttpCloseHandle(connect);

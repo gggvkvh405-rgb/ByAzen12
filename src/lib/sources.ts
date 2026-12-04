@@ -14,6 +14,8 @@ const PIPED_INSTANCES = [
   'https://pipedapi.drgns.space',
   'https://pipedapi.smnz.de',
   'https://pipedapi.reallyaweso.me',
+  'https://pipedapi.leptons.xyz',
+  'https://pipedapi.nosebs.ru',
 ];
 
 const INVIDIOUS_INSTANCES = [
@@ -22,6 +24,8 @@ const INVIDIOUS_INSTANCES = [
   'https://yewtu.be',
   'https://invidious.privacyredirect.com',
   'https://invidious.perennialte.ch',
+  'https://inv.tux.pizza',
+  'https://invidious.protokolla.fi',
 ];
 
 const SAAVN_INSTANCES = [
@@ -835,7 +839,6 @@ export function mapYouTubeToTrack(item: YouTubeItem, source: SourceKind = 'youtu
     artist: cleanArtist,
     album: source === 'spotify' ? 'Dotify / Spotify' : source === 'yandex' ? 'Яндекс Музыка' : source === 'vk' ? 'VK Музыка' : 'YouTube Music',
     cover: item.thumbnail || makeCover(`yt-${item.id}`, item.title, cleanArtist),
-    src: `yt:${item.id}`,
     duration: item.duration,
     genre: badge,
     source,
@@ -905,7 +908,7 @@ export async function resolveYouTubeAudioStream(
 
   const invidiousStreamTasks = INVIDIOUS_INSTANCES.map((base) => async (): Promise<string> => {
     const data = await fetchJson<InvidiousVideoResponse>(
-      `${base}/api/v1/videos/${videoId}`,
+      `${base}/api/v1/videos/${videoId}?local=true`,
       timeoutMs,
     );
     const formats = (data.adaptiveFormats || []).filter(
@@ -918,7 +921,18 @@ export async function resolveYouTubeAudioStream(
       if (aMp4 !== bMp4) return bMp4 - aMp4;
       return asNumber(b.bitrate) - asNumber(a.bitrate);
     });
-    return formats[0].url as string;
+    const rawUrl = formats[0].url as string;
+    // Используем проксированный поток самого Invidious (?local=true), чтобы работать даже при блокировке googlevideo.com!
+    if (rawUrl.startsWith('/')) {
+      return `${base}${rawUrl}`;
+    }
+    if (rawUrl.includes('googlevideo.com/videoplayback')) {
+      const qIdx = rawUrl.indexOf('?');
+      if (qIdx >= 0) {
+        return `${base}/latest_version?id=${videoId}&itag=140&local=true`;
+      }
+    }
+    return rawUrl;
   });
 
   try {
@@ -979,7 +993,7 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
     });
   }
 
-  // 1) Мгновенные прямые 320kbps потоки JioSaavn
+  // 1) Мгновенные прямые 320kbps потоки JioSaavn (работают напрямую без YouTube!)
   tasks.push(async () => {
     const saavn = await searchSaavnFull(query);
     const match =
@@ -988,29 +1002,22 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
         (s) =>
           s.src &&
           track.title.length >= 3 &&
-          s.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
-      );
-    if (!match?.src) throw new Error('No Saavn exact match');
+          s.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 10)),
+      ) ||
+      saavn[0];
+    if (!match?.src) throw new Error('No Saavn match');
     return { url: match.src, duration: match.duration || track.duration, isPreview: false };
   });
 
-  // 2) Прямой аудиопоток YouTube Music (Piped + Invidious) или мгновенный фоновый движок yt:<id>
+  // 2) Прямой аудиопоток через незаблокированные зеркала Piped + Invidious (НЕ вызывает yt: вперёд прямых потоков!)
   tasks.push(async () => {
     const best = track.youtubeId
       ? { id: track.youtubeId, duration: track.duration }
       : await (ytSearchShared || findBestYt());
-    const directUrl = await resolveYouTubeAudioStream(best.id, 1800);
-    if (directUrl) {
-      return {
-        url: directUrl,
-        youtubeId: best.id,
-        duration: best.duration || track.duration,
-        isPreview: false,
-      };
-    }
-    // Мгновенный запуск через скрытый фоновый YouTube Audio Engine (100% полный трек, 0 всплывающих окон!)
+    const directUrl = await resolveYouTubeAudioStream(best.id, 3000);
+    if (!directUrl) throw new Error('No direct YT audio stream');
     return {
-      url: `yt:${best.id}`,
+      url: directUrl,
       youtubeId: best.id,
       duration: best.duration || track.duration,
       isPreview: false,
@@ -1028,8 +1035,9 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
         (item) =>
           item.src &&
           track.title.length >= 3 &&
-          item.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
-      );
+          item.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 10)),
+      ) ||
+      list[0];
     if (!match?.src) throw new Error('No Audius match');
     return { url: match.src, duration: match.duration || track.duration, isPreview: false };
   });
@@ -1048,13 +1056,11 @@ export async function resolveFullStreamForTrack(track: Track): Promise<ResolvedS
   } catch {
     if (track.youtubeId) {
       const fallbackUrl = `yt:${track.youtubeId}`;
-      streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: fallbackUrl });
       return { url: fallbackUrl, youtubeId: track.youtubeId, duration: track.duration, isPreview: false };
     }
     const foundYt = discoveredYt as YouTubeItem | null;
     if (foundYt && foundYt.id) {
       const fallbackUrl = `yt:${foundYt.id}`;
-      streamUrlCache.set(fullCacheKey, { ts: Date.now(), url: fallbackUrl });
       return {
         url: fallbackUrl,
         youtubeId: foundYt.id,
@@ -1070,50 +1076,18 @@ export async function resolveInstantStream(
   track: Track,
   onFullUpgrade?: (full: ResolvedStreamResult) => void,
 ): Promise<ResolvedStreamResult | null> {
-  // НИКОГДА не возвращаем 30-секундные обрезки!
-  // Если у трека уже есть youtubeId — мгновенно включаем полный трек через yt:<id> (0 мс ожидания!),
-  // а если в фоне найдётся прямой 320kbps аудиопоток — тихо подменяем или кэшируем.
-  if (track.youtubeId && (!track.src || track.src.startsWith('yt:'))) {
-    const query = (track.streamQuery || `${track.artist} - ${track.title}`).trim();
-    const ytCached = streamUrlCache.get(track.youtubeId) || streamUrlCache.get(`full:${query.toLowerCase()}`);
-    if (ytCached && Date.now() - ytCached.ts < 20 * 60 * 1000) {
-      return {
-        url: ytCached.url,
-        youtubeId: track.youtubeId,
-        duration: track.duration,
-        isPreview: false,
-      };
-    }
-    if (onFullUpgrade) {
-      void resolveYouTubeAudioStream(track.youtubeId, 2500)
-        .then((direct) => {
-          if (direct) {
-            onFullUpgrade({
-              url: direct,
-              youtubeId: track.youtubeId,
-              duration: track.duration,
-              isPreview: false,
-            });
-          }
-        })
-        .catch(() => {});
-    }
-    return {
-      url: `yt:${track.youtubeId}`,
-      youtubeId: track.youtubeId,
-      duration: track.duration,
-      isPreview: false,
-    };
+  // Если у трека уже есть ПРЯМОЙ полный поток (Saavn 320k / Audius / Archive / Piped) — отдаём за 0 мс!
+  if (track.src && !track.preview && !track.src.startsWith('yt:')) {
+    return { url: track.src, duration: track.duration, youtubeId: track.youtubeId, isPreview: false };
   }
 
+  // Иначе запускаем быструю параллельную гонку ПРЯМЫХ полных аудиопотоков (работает даже там, где YouTube заблокирован!)
   const full = await resolveFullStreamForTrack(track);
   if (full?.url) {
     onFullUpgrade?.(full);
     return full;
   }
-  return track.src && !track.preview
-    ? { url: track.src, duration: track.duration, isPreview: false }
-    : null;
+  return null;
 }
 
 /**
@@ -1234,7 +1208,7 @@ export async function searchYandexMusic(
         const ytMatch = ytList[idx];
         return {
           ...track,
-          src: svMatch?.src || (ytMatch?.id ? `yt:${ytMatch.id}` : undefined),
+          src: svMatch?.src,
           preview: false,
           youtubeId: ytMatch?.id,
           duration: track.duration || svMatch?.duration || ytMatch?.duration || 0,
