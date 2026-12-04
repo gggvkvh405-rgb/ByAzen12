@@ -10,12 +10,15 @@ const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
   'https://api.piped.private.coffee',
   'https://pipedapi.adminforge.de',
+  'https://pipedapi.ducks.party',
+  'https://pipedapi.drgns.space',
 ];
 
 const INVIDIOUS_INSTANCES = [
   'https://inv.nadeko.net',
   'https://invidious.nerdvpn.de',
   'https://yewtu.be',
+  'https://invidious.privacyredirect.com',
 ];
 
 const CORS_PROXIES = [
@@ -144,18 +147,25 @@ export function deduplicateTracks(lists: Track[][]): Track[] {
       if (!existing) {
         seen.set(key, track);
       } else {
-        // Предпочитаем трек, у которого есть готовый src + youtubeId или полный поток без preview
+        // Всегда сохраняем и мгновенный src (для старта за 0 сек), и youtubeId / streamQuery (для подгрузки полного потока)
         const existingFull = Boolean(existing.src && !existing.preview);
         const candidateFull = Boolean(track.src && !track.preview);
         if (!existingFull && candidateFull) {
           seen.set(key, {
             ...track,
             cover: track.cover || existing.cover,
+            youtubeId: track.youtubeId || existing.youtubeId,
           });
-        } else if (!existing.youtubeId && track.youtubeId) {
-          seen.set(key, { ...existing, youtubeId: track.youtubeId });
-        } else if (!existing.src && track.src) {
-          seen.set(key, { ...existing, src: track.src, preview: track.preview });
+        } else {
+          seen.set(key, {
+            ...existing,
+            cover: existing.cover || track.cover,
+            src: existing.src || track.src,
+            preview: existing.src ? existing.preview : track.preview,
+            youtubeId: existing.youtubeId || track.youtubeId,
+            streamQuery: existing.streamQuery || track.streamQuery,
+            duration: Math.max(existing.duration || 0, track.duration || 0),
+          });
         }
       }
     }
@@ -544,8 +554,24 @@ export function mapYouTubeToTrack(item: YouTubeItem, source: SourceKind = 'youtu
 }
 
 export async function searchYouTubeTracks(query: string, signal?: AbortSignal): Promise<Track[]> {
-  const items = await searchYouTube(query, signal);
-  return items.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'));
+  const [ytRes, ruRes, dzRes] = await Promise.allSettled([
+    searchYouTube(query, signal),
+    searchITunes(query || 'phonk', signal, 'RU'),
+    searchDeezer(query || 'phonk', signal),
+  ]);
+  const ytTracks =
+    ytRes.status === 'fulfilled'
+      ? ytRes.value.map((item) => mapYouTubeToTrack(item, 'youtube', 'YouTube · Полный'))
+      : [];
+  const ruTracks =
+    ruRes.status === 'fulfilled'
+      ? ruRes.value.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }))
+      : [];
+  const dzTracks =
+    dzRes.status === 'fulfilled'
+      ? dzRes.value.map((t) => ({ ...t, source: 'youtube' as const, genre: 'YouTube · Аудио' }))
+      : [];
+  return deduplicateTracks([ruTracks, dzTracks, ytTracks]);
 }
 
 export async function resolveYouTubeAudioStream(videoId: string): Promise<string | null> {
@@ -601,6 +627,7 @@ export async function resolveFullStreamForTrack(track: Track): Promise<{
   url: string;
   youtubeId?: string;
   duration?: number;
+  isPreview?: boolean;
 } | null> {
   if (track.youtubeId) {
     const direct = await resolveYouTubeAudioStream(track.youtubeId);
@@ -614,8 +641,8 @@ export async function resolveFullStreamForTrack(track: Track): Promise<{
     return { url: cached.url };
   }
 
-  // Пробуем параллельно полные потоки YouTube Music и Audius
-  type ResolvedAudio = { url: string; youtubeId?: string; duration?: number };
+  // Пробуем параллельно полные потоки YouTube Music, Audius и прямые аудиопотоки iTunes / Deezer
+  type ResolvedAudio = { url: string; youtubeId?: string; duration?: number; isPreview?: boolean };
 
   const ytTask = async (): Promise<ResolvedAudio> => {
     const items = await searchYouTube(`${query} audio`);
@@ -633,10 +660,16 @@ export async function resolveFullStreamForTrack(track: Track): Promise<{
 
   const audiusTask = async (): Promise<ResolvedAudio> => {
     const list = await searchAudius(query);
-    const match = list.find(
-      (item) => item.src && normKey(item.artist, item.title) === normKey(track.artist, track.title),
-    );
-    if (!match?.src) throw new Error('No exact Audius match');
+    const match =
+      list.find(
+        (item) => item.src && normKey(item.artist, item.title) === normKey(track.artist, track.title),
+      ) ||
+      list.find(
+        (item) =>
+          item.src &&
+          item.title.toLowerCase().includes(track.title.toLowerCase().slice(0, 12)),
+      );
+    if (!match?.src) throw new Error('No Audius match');
     return { url: match.src, duration: match.duration || track.duration };
   };
 
@@ -645,7 +678,31 @@ export async function resolveFullStreamForTrack(track: Track): Promise<{
     streamUrlCache.set(cacheKey, { ts: Date.now(), url: resolved.url });
     return resolved;
   } catch {
-    return track.src ? { url: track.src, duration: track.duration } : null;
+    // Безотказный фолбэк: если узлы Piped/Invidious недоступны, берём прямой аудиопоток из iTunes RU/US или Deezer —
+    // трек ВСЁ РАВНО включится прямо в плеере без открытия чёрного окна YouTube!
+    try {
+      const directFallback = await raceFirstSuccess<ResolvedAudio>([
+        async () => {
+          const dz = await searchDeezer(query);
+          if (!dz[0]?.src) throw new Error('No Deezer stream');
+          return { url: dz[0].src, duration: dz[0].duration || track.duration, isPreview: true };
+        },
+        async () => {
+          const itRu = await searchITunes(query, undefined, 'RU');
+          if (!itRu[0]?.src) throw new Error('No iTunes RU stream');
+          return { url: itRu[0].src, duration: itRu[0].duration || track.duration, isPreview: true };
+        },
+        async () => {
+          const itUs = await searchITunes(query, undefined, 'US');
+          if (!itUs[0]?.src) throw new Error('No iTunes US stream');
+          return { url: itUs[0].src, duration: itUs[0].duration || track.duration, isPreview: true };
+        },
+      ]);
+      streamUrlCache.set(cacheKey, { ts: Date.now(), url: directFallback.url });
+      return directFallback;
+    } catch {
+      return track.src ? { url: track.src, duration: track.duration } : null;
+    }
   }
 }
 
@@ -775,7 +832,7 @@ export async function searchYandexMusic(
     const fromYt: Track[] = ytList.map((item) =>
       mapYouTubeToTrack(item, 'yandex', 'Яндекс · Полный поток'),
     );
-    result = deduplicateTracks([fromYt, fromItunes]);
+    result = deduplicateTracks([fromItunes, fromYt]);
   }
 
   setCachedTracks(cacheKey, result);
@@ -958,8 +1015,8 @@ export async function searchSpotifyPlayable(
     mapYouTubeToTrack(item, 'spotify', 'Dotify / Spotify · Полный'),
   );
 
-  // Склеиваем так, чтобы у треков были студийные обложки и при этом полная длительность + youtubeId
-  const merged = deduplicateTracks([ytMapped, dzList, itList]);
+  // Склеиваем так, чтобы у треков сразу был мгновенный аудиопоток (dz/it) + студийная обложка + youtubeId для подгрузки полного потока
+  const merged = deduplicateTracks([dzList, itList, ytMapped]);
   setCachedTracks(cacheKey, merged);
   return merged;
 }
@@ -1005,7 +1062,7 @@ export async function searchVkCatalogPlayable(
         }))
       : [];
 
-  const merged = deduplicateTracks([fromYt, fromRu, fromAudius]);
+  const merged = deduplicateTracks([fromRu, fromAudius, fromYt]);
   setCachedTracks(cacheKey, merged);
   return merged;
 }
@@ -1050,7 +1107,7 @@ export async function searchAllFast(
   };
 
   await Promise.allSettled([
-    searchYouTubeTracks(q, signal).then((res) => {
+    searchITunes(q, signal, 'RU').then((res) => {
       buckets[0] = res;
       pushUpdate();
     }),
@@ -1058,11 +1115,11 @@ export async function searchAllFast(
       buckets[1] = res;
       pushUpdate();
     }),
-    searchITunes(q, signal, 'RU').then((res) => {
+    searchAudius(q, signal).then((res) => {
       buckets[2] = res;
       pushUpdate();
     }),
-    searchAudius(q, signal).then((res) => {
+    searchYouTubeTracks(q, signal).then((res) => {
       buckets[3] = res;
       pushUpdate();
     }),

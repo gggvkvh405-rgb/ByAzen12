@@ -22,7 +22,6 @@ import {
   Settings2,
   SkipForward,
   Sparkles,
-  Tv,
   Upload,
   Wifi,
   X,
@@ -35,7 +34,6 @@ import { WaveProgress } from './components/WaveProgress';
 import { TrackList } from './components/TrackList';
 import { PlayerBar } from './components/PlayerBar';
 import { VkSettingsModal } from './components/VkSettingsModal';
-import { YouTubeModal } from './components/YouTubeModal';
 import { DotifyIcon, VkIcon, YandexIcon, YouTubeIcon } from './components/Icons';
 import { tracks as libraryTracks, genreList } from './data/tracks';
 import { makeCover } from './lib/cover';
@@ -59,7 +57,6 @@ import {
   searchSpotifyPlayable,
   searchVkCatalogPlayable,
   searchYandexMusic,
-  searchYouTube,
   searchYouTubeTracks,
 } from './lib/sources';
 import {
@@ -81,7 +78,6 @@ import type {
   RepeatMode,
   Track,
   ViewId,
-  YouTubeItem,
 } from './lib/types';
 
 const NAV: Array<{ id: ViewId; label: string; icon: typeof Home }> = [
@@ -141,10 +137,8 @@ export default function App() {
   const [onlineSource, setOnlineSource] = useState<OnlineSource>('all');
   const [onlineQuery, setOnlineQuery] = useState('');
   const [onlineTracks, setOnlineTracks] = useState<Track[]>([]);
-  const [youtubeResults, setYoutubeResults] = useState<YouTubeItem[]>([]);
   const [onlineLoading, setOnlineLoading] = useState(false);
   const [onlineError, setOnlineError] = useState('');
-  const [youtubeItem, setYoutubeItem] = useState<YouTubeItem | null>(null);
   const [resolvingTrackId, setResolvingTrackId] = useState<string | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<number | undefined>(undefined);
@@ -233,7 +227,7 @@ export default function App() {
           const readyTrack: Track = {
             ...track,
             src: resolved.url,
-            preview: false,
+            preview: Boolean(resolved.isPreview),
             duration: resolved.duration || track.duration,
             youtubeId: resolved.youtubeId || track.youtubeId,
           };
@@ -247,19 +241,8 @@ export default function App() {
           return;
         }
 
-        // Резерв: встроенное модальное окно внутри нашего приложения (тоже без ухода из ByAzen)
-        if (track.youtubeId) {
-          setYoutubeItem({
-            id: track.youtubeId,
-            title: track.title,
-            channel: track.artist,
-            thumbnail: track.cover,
-            duration: track.duration,
-            url: track.externalUrl || '',
-          });
-        } else {
-          flash('Не удалось получить прямой аудиопоток для этого трека. Попробуйте соседнюю версию в списке.');
-        }
+        // Никаких всплывающих чёрных видео-окон — только уведомление внутри плеера
+        flash('Аудиопоток этой записи сейчас недоступен — выберите соседнюю версию трека в списке.');
       });
     },
     [current?.id, flash, patchTrackStream, queue],
@@ -338,7 +321,18 @@ export default function App() {
     const audio = audioRef.current;
     if (!audio || !current) return;
     if (!current.src) {
-      setIsPlaying(false);
+      if (isPlaying && resolvingTrackId !== current.id) {
+        setResolvingTrackId(current.id);
+        void resolveFullStreamForTrack(current).then((resolved) => {
+          setResolvingTrackId((id) => (id === current.id ? null : id));
+          if (resolved?.url) {
+            patchTrackStream(current.id, resolved.url, resolved.duration, resolved.youtubeId);
+            setIsPlaying(true);
+          } else {
+            setIsPlaying(false);
+          }
+        });
+      }
       return;
     }
     const resolvedSrc = current.src.startsWith('synth:')
@@ -358,7 +352,7 @@ export default function App() {
     } else {
       audio.pause();
     }
-  }, [current, isPlaying, flash]);
+  }, [current, isPlaying, flash, patchTrackStream, resolvingTrackId]);
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.volume = muted ? 0 : volume;
@@ -564,13 +558,9 @@ export default function App() {
           setOnlineTracks(list);
           if (!list.length) setOnlineError('Открытый каталог VK ничего не нашёл.');
         } else if (effectiveSource === 'youtube') {
-          const [tracksList, rawYt] = await Promise.all([
-            searchYouTubeTracks(query || 'phonk', controller.signal),
-            searchYouTube(query || 'phonk', controller.signal),
-          ]);
+          const tracksList = await searchYouTubeTracks(query || 'phonk', controller.signal);
           if (controller.signal.aborted) return;
           setOnlineTracks(tracksList);
-          setYoutubeResults(rawYt);
           if (!tracksList.length) setOnlineError('YouTube Music ничего не вернул. Попробуйте другой запрос.');
         } else {
           let list: Track[] = [];
@@ -1340,47 +1330,6 @@ export default function App() {
                   }
                 />
               </div>
-
-              {onlineSource === 'youtube' && youtubeResults.length > 0 && (
-                <div className="mt-12">
-                  <div className="mb-4 flex items-center gap-2 text-xs tracking-[0.18em] text-white/40">
-                    <Tv size={14} /> ВИДЕОКЛИПЫ YOUTUBE (ОПЦИОНАЛЬНО ВНУТРИ ОКНА)
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                    {youtubeResults.slice(0, 9).map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setYoutubeItem(item)}
-                        className="group border border-white/10 bg-panel text-left transition-colors hover:border-white/35"
-                      >
-                        <div className="relative aspect-video overflow-hidden bg-black">
-                          {item.thumbnail && (
-                            <img
-                              src={item.thumbnail}
-                              alt=""
-                              className="h-full w-full object-cover grayscale transition-transform duration-500 group-hover:scale-105"
-                              loading="lazy"
-                            />
-                          )}
-                          <span className="absolute inset-0 grid place-items-center bg-black/30 opacity-0 transition-opacity group-hover:opacity-100">
-                            <span className="grid h-12 w-12 place-items-center rounded-full bg-white text-black">
-                              <Play size={18} fill="currentColor" />
-                            </span>
-                          </span>
-                          <span className="absolute bottom-2 right-2 bg-black/85 px-1.5 py-0.5 text-[10px] tabular-nums">
-                            {formatTime(item.duration)}
-                          </span>
-                        </div>
-                        <div className="p-4">
-                          <p className="line-clamp-2 text-sm font-medium leading-snug">{item.title}</p>
-                          <p className="mt-2 truncate text-xs text-white/40">{item.channel}</p>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
@@ -1618,27 +1567,6 @@ export default function App() {
         user={vkUser}
         loading={vkLoading}
         error={vkError}
-      />
-
-      <YouTubeModal
-        item={youtubeItem}
-        onClose={() => setYoutubeItem(null)}
-        onPlayAsAudio={(yt, streamUrl) => {
-          const ytTrack: Track = {
-            id: `yt-audio-${yt.id}`,
-            title: yt.title,
-            artist: yt.channel,
-            album: 'YouTube Music',
-            cover: yt.thumbnail || makeCover(`yt-${yt.id}`, yt.title, yt.channel),
-            src: streamUrl,
-            duration: yt.duration,
-            genre: 'YouTube · Аудио',
-            source: 'youtube',
-            externalUrl: yt.url,
-          };
-          playTrack(ytTrack, [ytTrack, ...queue.filter((t) => t.id !== ytTrack.id)]);
-          flash(`Играет аудиопоток: ${yt.title}`);
-        }}
       />
 
       {dragActive && (
