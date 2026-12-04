@@ -29,6 +29,70 @@ const INVIDIOUS_INSTANCES = [
   'https://invidious.protokolla.fi',
 ];
 
+/** itag'и полного аудио на Invidious: 140 (m4a 128k), 251 (webm opus), 139 (m4a 48k — на медленных ТСПУ). */
+const INVIDIOUS_LOCAL_ITAGS = [140, 251, 139];
+
+/** Проверка прямого аудио-URL первым байтом (native WinHTTP Range 0-0 или fetch с Range). */
+async function probeAudioUrl(url: string, timeoutMs = 2600): Promise<boolean> {
+  const withTimeout = <T,>(p: Promise<T>): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<T>((_, reject) => window.setTimeout(() => reject(new Error('probe timeout')), timeoutMs)),
+    ]);
+  if (typeof window !== 'undefined' && typeof window.byazenNativeHttp === 'function') {
+    try {
+      const raw = await withTimeout(window.byazenNativeHttp('GET', url, '', '', '', 'resolve'));
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { status?: number };
+      const status = asNumber(parsed?.status);
+      return status >= 200 && status < 400;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal, headers: { Range: 'bytes=0-0' } });
+      return res.ok || res.status === 206 || res.status === 200;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Живой Invidious local=true прокси полного трека (без googlevideo, без API-вызовов). */
+export async function resolveInvidiousLocalStream(
+  videoId: string,
+  timeoutMs = 2600,
+): Promise<string | null> {
+  const cached = streamUrlCache.get(`invlocal:${videoId}`);
+  if (cached && Date.now() - cached.ts < 20 * 60 * 1000) return cached.url;
+  const candidates: string[] = [];
+  for (const itag of INVIDIOUS_LOCAL_ITAGS) {
+    for (const base of INVIDIOUS_INSTANCES) {
+      candidates.push(`${base}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`);
+    }
+  }
+  try {
+    const url = await raceFirstSuccess<string>(
+      candidates.map((candidate) => () =>
+        probeAudioUrl(candidate, timeoutMs).then((ok) => {
+          if (!ok) throw new Error('probe failed');
+          return candidate;
+        }),
+      ),
+    );
+    streamUrlCache.set(`invlocal:${videoId}`, { ts: Date.now(), url });
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 const SAAVN_INSTANCES = [
   'https://saavn.dev',
   'https://jiosaavn-api-privatecvc2.vercel.app',
@@ -1422,6 +1486,13 @@ export async function resolveYouTubeAudioStream(
 ): Promise<string | null> {
   const cached = streamUrlCache.get(videoId);
   if (cached && Date.now() - cached.ts < 20 * 60 * 1000) return cached.url;
+
+  // 1) Прямые Invidious local=true прокси — ноль API-вызовов, полный трек, живёт при ТСПУ
+  const localProxy = await resolveInvidiousLocalStream(videoId, timeoutMs);
+  if (localProxy) {
+    streamUrlCache.set(videoId, { ts: Date.now(), url: localProxy });
+    return localProxy;
+  }
 
   const cobaltTasks = COBALT_INSTANCES.map((base) => async (): Promise<string> => {
     const data = await postJson<{ url?: string; status?: string }>(

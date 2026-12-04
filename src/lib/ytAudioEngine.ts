@@ -98,7 +98,7 @@ class HiddenYouTubeAudioEngine {
       const prevReady = window.onYouTubeIframeAPIReady;
       const timeout = window.setTimeout(() => {
         reject(new Error('YT IFrame API load timeout'));
-      }, 4000);
+      }, 9000);
 
       window.onYouTubeIframeAPIReady = () => {
         window.clearTimeout(timeout);
