@@ -1350,7 +1350,7 @@ export default function App() {
               <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/38">
                 <span className="inline-flex items-center gap-1.5">
                   <Sparkles size={12} className="text-white/55" />
-                  Все найденные треки играют внутри ByAzen. Для 30-сек превью полный поток догружается в фоне автоматически.
+                  Полные треки (до 320 kbps) без урезания до 30 секунд — воспроизведение прямо внутри ByAzen.
                 </span>
                 {resolvingTrackId && (
                   <span className="inline-flex items-center gap-1.5 text-white/80">

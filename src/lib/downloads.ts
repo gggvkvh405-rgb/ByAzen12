@@ -16,6 +16,12 @@ declare global {
     byazenOpenExternal?: (url: string) => Promise<boolean>;
     byazenSaveFile?: (filename: string, base64Data: string) => Promise<boolean>;
     byazenToggleFullscreen?: () => Promise<boolean>;
+    byazenNativeHttp?: (
+      method: string,
+      url: string,
+      body: string,
+      contentType: string,
+    ) => Promise<string>;
   }
 }
 

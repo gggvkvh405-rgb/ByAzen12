@@ -248,6 +248,7 @@ function compileExe(htmlPath, outputPath) {
     outputPath,
     '-Wl,--subsystem,windows',
     '-ldwmapi',
+    '-lwinhttp',
     '-lole32',
     '-lshlwapi',
     '-lversion',

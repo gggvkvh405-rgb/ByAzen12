@@ -6,11 +6,13 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <winhttp.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "native/webview_single.h"
@@ -367,6 +369,114 @@ static std::vector<unsigned char> decode_base64(const std::string &in) {
   return out;
 }
 
+static std::string escape_json_string(const std::string &in) {
+  std::string out;
+  out.reserve(in.size() + 16);
+  out.push_back('"');
+  for (unsigned char c : in) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+// Native WinHTTP client (bypasses browser CORS completely for full-length stream APIs!)
+static std::string winhttp_request(
+    const std::string &methodStr,
+    const std::string &urlStr,
+    const std::string &bodyStr,
+    const std::string &contentTypeStr) {
+  std::wstring wurl = webview::detail::widen_string(urlStr);
+  URL_COMPONENTS uc = {};
+  uc.dwStructSize = sizeof(uc);
+  wchar_t hostBuf[256] = {};
+  wchar_t pathBuf[2048] = {};
+  uc.lpszHostName = hostBuf;
+  uc.dwHostNameLength = 255;
+  uc.lpszUrlPath = pathBuf;
+  uc.dwUrlPathLength = 2047;
+  if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) return "";
+
+  HINTERNET session = WinHttpOpen(
+      L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+      WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session) return "";
+
+  WinHttpSetTimeouts(session, 3000, 3500, 4000, 5000);
+
+  HINTERNET connect = WinHttpConnect(session, hostBuf, uc.nPort, 0);
+  if (!connect) {
+    WinHttpCloseHandle(session);
+    return "";
+  }
+
+  std::wstring wmethod = webview::detail::widen_string(methodStr.empty() ? "GET" : methodStr);
+  DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+  HINTERNET req = WinHttpOpenRequest(
+      connect, wmethod.c_str(), pathBuf, nullptr,
+      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!req) {
+    WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    return "";
+  }
+
+  std::wstring headers = L"Accept: application/json, text/plain, */*\r\nAccept-Language: ru-RU,ru;q=0.9,en-US;q=0.8\r\n";
+  if (!contentTypeStr.empty()) {
+    headers += L"Content-Type: " + webview::detail::widen_string(contentTypeStr) + L"\r\n";
+  }
+
+  BOOL sent = WinHttpSendRequest(
+      req, headers.c_str(), static_cast<DWORD>(-1L),
+      bodyStr.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char *>(bodyStr.data()),
+      static_cast<DWORD>(bodyStr.size()),
+      static_cast<DWORD>(bodyStr.size()), 0);
+
+  std::string response;
+  if (sent && WinHttpReceiveResponse(req, nullptr)) {
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    WinHttpQueryHeaders(
+        req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    if (statusCode >= 200 && statusCode < 400) {
+      DWORD avail = 0;
+      while (WinHttpQueryDataAvailable(req, &avail) && avail > 0 && response.size() < 2 * 1024 * 1024) {
+        size_t cur = response.size();
+        response.resize(cur + avail);
+        DWORD readBytes = 0;
+        if (WinHttpReadData(req, &response[cur], avail, &readBytes)) {
+          response.resize(cur + readBytes);
+        } else {
+          response.resize(cur);
+          break;
+        }
+      }
+    }
+  }
+
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(connect);
+  WinHttpCloseHandle(session);
+  return response;
+}
+
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
   try {
     webview::webview app(false, nullptr);
@@ -384,6 +494,20 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     }
 
     app.init("window.__BYAZEN_DESKTOP__ = true;");
+
+    app.bind(
+        "byazenNativeHttp",
+        [&app](const std::string &id, const std::string &req, void *) {
+          std::thread([&app, id, req]() {
+            std::string method = webview::detail::json_parse(req, "", 0);
+            std::string url = webview::detail::json_parse(req, "", 1);
+            std::string body = webview::detail::json_parse(req, "", 2);
+            std::string ctype = webview::detail::json_parse(req, "", 3);
+            std::string out = winhttp_request(method, url, body, ctype);
+            app.resolve(id, 0, escape_json_string(out));
+          }).detach();
+        },
+        nullptr);
 
     app.bind("byazenToggleFullscreen", [&fullscreen](const std::string &) -> std::string {
       return fullscreen.toggle() ? "true" : "false";
